@@ -286,8 +286,26 @@ func ScanWorkspace(workspaceRoot string, opts ScanOptions) (*Catalog, error) {
 		wfctlManifests := make(map[string]*ParsedWfctlManifest) // dir -> parsed
 		wfctlLocks := make(map[string]*ParsedWfctlLockfile)     // dir -> parsed
 
+		// A Chart.yaml identifies a Helm chart in this exact commit tree.
+		// Its templates are source inputs, not raw manifests. Report the gap
+		// before reading any template body or trying the generic YAML parser.
+		helmDirs := helmTemplateDirs(blobs)
 		for _, entry := range blobs {
 			if isExcludedRepoPath(entry.Path) {
+				continue
+			}
+			if isHelmTemplate(entry.Path, helmDirs) {
+				cat.Issues = append(cat.Issues, Issue{
+					Severity:     SeverityWarning,
+					Code:         "helm_template_unrendered",
+					ConsumerRepo: repoKey,
+					ConsumerPath: entry.Path,
+					Message:      "Helm template not rendered; dependency edges may be missing",
+				})
+				repoScan.Status = StatusIncomplete
+				if repoScan.Reason == "" {
+					repoScan.Reason = "one or more Helm templates were not rendered"
+				}
 				continue
 			}
 			kind := classifyManifestFile(entry.Path)
@@ -441,6 +459,30 @@ func isExcludedRepoPath(relPath string) bool {
 	for _, seg := range strings.Split(lower, "/") {
 		switch seg {
 		case "vendor", "node_modules", ".git", "dist", "build", "target", ".worktrees", "_worktrees", "archive", "archives":
+			return true
+		}
+	}
+	return false
+}
+
+// helmTemplateDirs uses committed chart markers only, not directory names
+// that happen to contain "helm" or "templates". Nested charts are independent.
+func helmTemplateDirs(blobs []TreeEntry) map[string]struct{} {
+	dirs := make(map[string]struct{})
+	for _, entry := range blobs {
+		if path.Base(entry.Path) == "Chart.yaml" && !isExcludedRepoPath(entry.Path) {
+			dirs[path.Join(path.Dir(entry.Path), "templates")] = struct{}{}
+		}
+	}
+	return dirs
+}
+
+// isHelmTemplate includes non-YAML files (e.g. _helpers.tpl and NOTES.txt):
+// Helm can evaluate those too. Never infer a verified dependency from raw
+// template text, even when it happens to be valid YAML before rendering.
+func isHelmTemplate(relPath string, dirs map[string]struct{}) bool {
+	for dir := path.Dir(relPath); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		if _, ok := dirs[dir]; ok {
 			return true
 		}
 	}
