@@ -37,7 +37,7 @@ jobs:
       - name: Configure git for private modules
         run: git config --global url."https://${{ secrets.RELEASES_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
-      - uses: GoCodeAlone/setup-wfctl@544467d2d1f47cf0b4a59fd98b52fe8fd2750572
+      - uses: GoCodeAlone/setup-wfctl@4a3e8d3ec34557eabe95a04e964f50e1d9d06ac1 # v1.1.5
         with:
           version: v0.93.1
           install-dir: ${{ runner.temp }}/wfctl-bin
