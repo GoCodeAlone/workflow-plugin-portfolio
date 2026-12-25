@@ -57,25 +57,33 @@ var buildVersionOption = sdk.WithBuildVersion(sdk.ResolveBuildVersion(Version))
 const usage = `portfolio — cross-repo portfolio catalog generator
 
 Usage:
-  portfolio --wfctl-cli portfolio scan <workspace-root> [--taxonomy <path>]
+  portfolio --wfctl-cli portfolio scan <workspace-root> [--taxonomy <path>] [--deps]
   portfolio --wfctl-cli portfolio status <workspace-root>
+  portfolio --wfctl-cli portfolio deps <scan|reverse|cascade> ...
 
 Subcommands:
   portfolio scan <workspace-root>
       Walk sibling git repos, collect git/gh/capability facts, merge with the
       existing docs/PORTFOLIO.md (preserving human-curated status verbatim),
-      and write docs/PORTFOLIO.md + docs/FOLLOWUPS.md.
+      and write docs/PORTFOLIO.md + docs/FOLLOWUPS.md. Pass --deps to also
+      generate docs/DEPENDENCIES.json and docs/DEPENDENCIES.md.
       Pre-write fail-closed: aborts if the workspace repo is not PRIVATE (V7).
 
   portfolio status <workspace-root>
       Print an overview of the last catalog (counts by category +
       active/stale/abandoned markers).
 
+  portfolio deps <scan|reverse|cascade>
+      Generate or query the deterministic default-branch reverse-dependency
+      catalog and topological release cascade ordering.
+
 Flags:
   --taxonomy <path>   Path to capabilities taxonomy.yaml (default:
                       <workspace-root>/workflow/data/capabilities/taxonomy.yaml).
                       If absent, the capability/inventory path is skipped with
                       a warning (degradation, not an error).
+  --deps              Also generate docs/DEPENDENCIES.json and docs/DEPENDENCIES.md
+                      during portfolio scan.
   --help, -h          Show this usage.
 
 This binary is invoked by wfctl via capabilities.cliCommands[] in plugin.json.
@@ -121,6 +129,9 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, usage)
 		return 0
 	}
+	if sub == "deps" {
+		return runDepsCmd(context.Background(), subArgs, stdout, stderr)
+	}
 	for _, a := range subArgs {
 		if isHelp(a) {
 			fmt.Fprint(stdout, usage)
@@ -146,6 +157,7 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 // and Go's stdlib flag package stops at the first non-flag arg.
 func runScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	var taxonomyPath string
+	var includeDeps bool
 	var positionals []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -153,6 +165,8 @@ func runScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		case a == "-h" || a == "--help":
 			fmt.Fprint(stdout, usage)
 			return 0
+		case a == "--deps":
+			includeDeps = true
 		case a == "--taxonomy":
 			if i+1 >= len(args) {
 				fmt.Fprintln(stderr, "error: --taxonomy requires a value")
@@ -186,6 +200,7 @@ func runScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		taxonomyPath:     taxonomyPath,
 		workflowVersion:  workflowVersion(),
 		visibilityTarget: visibility.DefaultTargetRepo,
+		includeDeps:      includeDeps,
 	}
 	return runScan(ctx, opts, stdout, stderr)
 }
@@ -201,6 +216,8 @@ type scanOptions struct {
 	// skipVisibility bypasses AssertTargetPrivate (for e2e fixtures that
 	// are not real gh repos). Production invocations leave this false.
 	skipVisibility bool
+	// includeDeps enables writing docs/DEPENDENCIES.json and docs/DEPENDENCIES.md.
+	includeDeps bool
 }
 
 // runScan is the testable scan core. Steps:
@@ -351,6 +368,19 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 	// opt-in (never created by scan). Missing-member repos are warned on
 	// stderr (P-V6).
 	writeProjectsRollup(docsDir, merged, stdout, stderr)
+
+	// 8. Optional reverse-dependency catalog generation (--deps). V7 visibility
+	// was already verified at step 1, so skipVisibility is safely propagated.
+	if opts.includeDeps {
+		if code := runDepsScan(ctx, depsScanOptions{
+			workspaceRoot:    ws,
+			visibilityTarget: opts.visibilityTarget,
+			skipVisibility:   true,
+			repos:            repos,
+		}, stdout, stderr); code != 0 {
+			return code
+		}
+	}
 
 	return 0
 }
