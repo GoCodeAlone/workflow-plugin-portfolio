@@ -16,6 +16,9 @@ builds:
     binary: portfolio
     env:
       - CGO_ENABLED=0
+    hooks:
+      post:
+        - 'bash scripts/verify-portfolio-dispatch.sh --build-target "{{ .Target }}" "{{ .Path }}"'
     goos:
       - linux
       - darwin

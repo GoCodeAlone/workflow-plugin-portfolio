@@ -9,6 +9,7 @@ permissions:
   contents: write
 
 env:
+  GOWORK: 'off'
   GONOSUMCHECK: github.com/GoCodeAlone/*
   GONOSUMDB: github.com/GoCodeAlone/*
   GOPRIVATE: github.com/GoCodeAlone/*
@@ -24,22 +25,28 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.26'
+          go-version-file: go.mod
           cache: true
+
+      - name: Require native release matrix and pre-publish hook
+        run: |
+          go mod verify
+          go mod tidy -diff
+          go test -mod=readonly -count=1 ./cmd/portfolio -run '^TestReleaseGateWiring$'
 
       - name: Configure git for private modules
         run: git config --global url."https://${{ secrets.RELEASES_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
-      - name: Install wfctl v0.80.25
-        run: |
-          mkdir -p "${RUNNER_TEMP}/wfctl-bin"
-          curl -sSfL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -o "${RUNNER_TEMP}/wfctl-bin/wfctl" \
-            "https://github.com/GoCodeAlone/workflow/releases/download/v0.80.25/wfctl-linux-amd64"
-          chmod +x "${RUNNER_TEMP}/wfctl-bin/wfctl"
+      - uses: GoCodeAlone/setup-wfctl@544467d2d1f47cf0b4a59fd98b52fe8fd2750572
+        with:
+          version: v0.93.1
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          skip-update: true
 
       - name: Validate plugin contract for publish (pre-build)
-        run: "${{ runner.temp }}/wfctl-bin/wfctl plugin validate-contract --for-publish --tag ${{ github.ref_name }} ."
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: wfctl plugin validate-contract --for-publish --tag "$RELEASE_TAG" .
 
       - uses: goreleaser/goreleaser-action@v7
         with:
@@ -53,22 +60,15 @@ jobs:
       # wfctl plugin verify-capabilities calls PluginService.GetManifest via gRPC
       # — inapplicable to a pure-cliCommands binary (fails the go-plugin handshake).
       # Runtime truth-check that applies here = the declared cliCommands dispatch.
+      # The GoReleaser native post-build hook probes the binary before publish.
+      # Require the exact native artifact again; absence must block registry sync.
       - name: Verify cliCommands dispatch (runtime truth-check)
-        run: |
-          RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          BIN=$(jq -r --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("portfolio")))] | .[0].path // ""' \
-            dist/artifacts.json)
-          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
-            echo "::warning::No matching linux/$RUNNER_ARCH binary in dist/artifacts.json; skipping dispatch check"
-            jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
-            exit 0
-          fi
-          "$BIN" --wfctl-cli portfolio scan --help >/dev/null
-          echo "cliCommands dispatch OK (--wfctl-cli portfolio scan --help exited 0)"
+        run: bash scripts/verify-portfolio-dispatch.sh --artifacts dist/artifacts.json
 
       - name: Verify shipped plugin.json carries tag (post-build)
-        run: "${{ runner.temp }}/wfctl-bin/wfctl plugin validate-contract --for-publish --tag ${{ github.ref_name }} --release-dir . ."
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: wfctl plugin validate-contract --for-publish --tag "$RELEASE_TAG" --release-dir . .
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')

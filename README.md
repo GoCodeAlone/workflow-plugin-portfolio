@@ -25,3 +25,17 @@ handling, and staged rollout plan.
 
 The plugin binary is invoked by wfctl as `portfolio --wfctl-cli portfolio <subcommand>`;
 end users call it through `wfctl portfolio ...`.
+
+## Validation and releases
+
+PRs and main run module verification/tidy, native Go race tests, vet, a
+real CLI build/dispatch against a disposable fixture, and the plugin contract
+validator on GitHub-hosted runners. The versioned `setup-wfctl` action installs
+the pinned validation CLI; the plugin's existing minimum engine version and
+Go dependency version are unchanged.
+
+GoReleaser checks the actual native binary in a post-build hook before
+publication. The release workflow also requires exactly one matching native
+binary in `dist/artifacts.json` and repeats the dispatch check before allowing
+registry notification. Cross-compiled binaries are not executed on the host.
+The existing GoReleaser publishing and registry notification paths are retained.
