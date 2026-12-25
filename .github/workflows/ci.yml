@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  GOWORK: 'off'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Verify module manifests
+        run: |
+          go mod verify
+          go mod tidy -diff
+      - name: Test and vet
+        run: |
+          go test -mod=readonly -race -count=1 ./...
+          go vet -mod=readonly ./...
+      - name: Build and exercise native CLI
+        run: |
+          go build -mod=readonly -o "$RUNNER_TEMP/portfolio" ./cmd/portfolio
+          bash scripts/verify-portfolio-dispatch.sh "$RUNNER_TEMP/portfolio"
+      - uses: GoCodeAlone/setup-wfctl@544467d2d1f47cf0b4a59fd98b52fe8fd2750572
+        with:
+          version: v0.93.1
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          skip-update: true
+      - name: Validate plugin contract
+        run: wfctl plugin validate-contract .
