@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strings"
 )
 
@@ -23,9 +24,12 @@ var ErrNotPrivate = errors.New("target repo is not confirmed PRIVATE")
 // AssertTargetPrivate for testability.
 const DefaultTargetRepo = "GoCodeAlone/workspace"
 
+var repoTargetPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
+
 // AssertTargetPrivate verifies (V7) that the target repo is PRIVATE via
-// `gh repo view <repo> --json visibility`. It returns nil only when gh
-// confirms visibility == "PRIVATE". Any other outcome — PUBLIC, unknown,
+// `gh repo view github.com/<repo> --json nameWithOwner,visibility`. It returns nil
+// only when gh confirms the exact repository identity and visibility == "PRIVATE".
+// Any other outcome — PUBLIC, unknown,
 // gh missing/unauthenticated/offline, repo not found, or empty target —
 // returns a non-nil error wrapping ErrNotPrivate (fail closed: never
 // proceed to write).
@@ -37,8 +41,8 @@ const DefaultTargetRepo = "GoCodeAlone/workspace"
 // DefaultTargetRepo when it wants the canonical workspace assertion.
 func AssertTargetPrivate(ctx context.Context, repo string) error {
 	target := strings.TrimSpace(repo)
-	if target == "" {
-		return fmt.Errorf("%w: empty target repo (pass DefaultTargetRepo explicitly)", ErrNotPrivate)
+	if !repoTargetPattern.MatchString(target) {
+		return fmt.Errorf("%w: target must be a concrete GitHub owner/repository", ErrNotPrivate)
 	}
 
 	if _, err := exec.LookPath("gh"); err != nil {
@@ -46,21 +50,22 @@ func AssertTargetPrivate(ctx context.Context, repo string) error {
 	}
 
 	// Bound the gh invocation by the caller's context deadline (if any).
-	cmd := exec.CommandContext(ctx, "gh", "repo", "view", target, "--json", "visibility")
-	out, err := cmd.CombinedOutput()
+	cmd := exec.CommandContext(ctx, "gh", "repo", "view", "github.com/"+target, "--json", "nameWithOwner,visibility")
+	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("%w: gh repo view %q failed: %v (%s)", ErrNotPrivate, target, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%w: gh repo view %q failed: %v", ErrNotPrivate, target, err)
 	}
 
 	var view struct {
-		Visibility string `json:"visibility"`
+		Visibility    string `json:"visibility"`
+		NameWithOwner string `json:"nameWithOwner"`
 	}
 	if jErr := json.Unmarshal(out, &view); jErr != nil {
 		return fmt.Errorf("%w: gh repo view %q returned unparseable JSON: %v", ErrNotPrivate, target, jErr)
 	}
 
-	if !strings.EqualFold(strings.TrimSpace(view.Visibility), "PRIVATE") {
-		return fmt.Errorf("%w: %q visibility=%q", ErrNotPrivate, target, view.Visibility)
+	if !strings.EqualFold(view.NameWithOwner, target) || view.Visibility != "PRIVATE" {
+		return fmt.Errorf("%w: %q identity or visibility not confirmed", ErrNotPrivate, target)
 	}
 	return nil
 }

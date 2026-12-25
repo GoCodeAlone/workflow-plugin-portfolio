@@ -51,7 +51,10 @@ func initGitRepoWithFiles(t *testing.T, dir, remote string, files map[string]str
 	}
 	run("add", ".")
 	run("commit", "-q", "-m", "initial default branch manifests")
-	return run("rev-parse", "HEAD")
+	sha := run("rev-parse", "HEAD")
+	// Simulate fetched remote default ref origin/main so default-branch provenance is authoritative.
+	run("update-ref", "refs/remotes/origin/main", sha)
+	return sha
 }
 
 // TestScanWorkspace_DefaultBranchIsolationAndPrivacy proves:
@@ -299,5 +302,127 @@ func TestReverseDepsAndCascadeOrder_DiamondDAGScopeFilterAndCycles(t *testing.T)
 	wantBlocked := []string{"GoCodeAlone/after-cycle", "GoCodeAlone/cycle-a", "GoCodeAlone/cycle-b"}
 	if !reflect.DeepEqual(cycRes.BlockedByCycles, wantBlocked) {
 		t.Fatalf("BlockedByCycles = %v, want %v", cycRes.BlockedByCycles, wantBlocked)
+	}
+}
+
+func TestScanWorkspace_DefaultBranchStrictnessMalformedAndIncompleteSurfacing(t *testing.T) {
+	requireGit(t)
+	ws := t.TempDir()
+
+	// 1. Scratch feature-branch only repo (no origin default, no main/master) -> MUST NOT fall back to HEAD!
+	scratchDir := filepath.Join(ws, "scratch-only")
+	if err := os.MkdirAll(scratchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit(scratchDir, "init", "-q", "-b", "feature/scratch")
+	runGit(scratchDir, "config", "user.email", "t@example.com")
+	runGit(scratchDir, "config", "user.name", "T")
+	runGit(scratchDir, "remote", "add", "origin", "https://github.com/GoCodeAlone/scratch-only.git")
+	if err := os.WriteFile(filepath.Join(scratchDir, "go.mod"), []byte("module github.com/GoCodeAlone/scratch-only\nrequire github.com/GoCodeAlone/workflow v0.93.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(scratchDir, "add", ".")
+	runGit(scratchDir, "commit", "-q", "-m", "scratch")
+
+	// 2. Local-only main (no origin/main fetched) -> scanned as incomplete/unverified default branch.
+	localMainDir := filepath.Join(ws, "local-main-only")
+	if err := os.MkdirAll(localMainDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(localMainDir, "init", "-q", "-b", "main")
+	runGit(localMainDir, "config", "user.email", "t@example.com")
+	runGit(localMainDir, "config", "user.name", "T")
+	runGit(localMainDir, "remote", "add", "origin", "https://github.com/GoCodeAlone/local-main-only.git")
+	if err := os.WriteFile(filepath.Join(localMainDir, "go.mod"), []byte("module github.com/GoCodeAlone/local-main-only\nrequire github.com/GoCodeAlone/workflow v0.93.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(localMainDir, "add", ".")
+	runGit(localMainDir, "commit", "-q", "-m", "local main")
+
+	// 3. Authoritative origin/main repo with malformed wfctl.yaml -> MUST be marked StatusIncomplete!
+	badWfctlDir := filepath.Join(ws, "bad-wfctl")
+	initGitRepoWithFiles(t, badWfctlDir, "https://github.com/GoCodeAlone/bad-wfctl.git", map[string]string{
+		"wfctl.yaml": "plugins: [\n  unclosed",
+	})
+
+	cat, err := ScanWorkspace(ws, ScanOptions{
+		Repos: []scanner.Repo{
+			{Path: scratchDir, Remote: "https://github.com/GoCodeAlone/scratch-only.git"},
+			{Path: localMainDir, Remote: "https://github.com/GoCodeAlone/local-main-only.git"},
+			{Path: badWfctlDir, Remote: "https://github.com/GoCodeAlone/bad-wfctl.git"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanWorkspace: %v", err)
+	}
+
+	if cat.Summary.ReposScanned != 0 || cat.Summary.ReposIncomplete != 3 {
+		t.Fatalf("expected all 3 repos incomplete (0 scanned), got %+v (repos=%+v)", cat.Summary, cat.Repos)
+	}
+	for _, e := range cat.Edges {
+		if e.ConsumerRepo == "GoCodeAlone/scratch-only" {
+			t.Fatalf("scratch feature-branch HEAD must not emit edges: %+v", e)
+		}
+	}
+
+	// ReverseDeps & CascadeOrder must explicitly surface incomplete catalog status.
+	rev := ReverseDeps(cat, "GoCodeAlone/workflow", QueryOptions{})
+	if !rev.CatalogIncomplete || len(rev.IncompleteRepos) != 3 {
+		t.Fatalf("ReverseDeps must report CatalogIncomplete with 3 repos, got %+v", rev)
+	}
+	casc := CascadeOrder(cat, "GoCodeAlone/workflow", QueryOptions{})
+	if !casc.CatalogIncomplete || len(casc.IncompleteRepos) != 3 {
+		t.Fatalf("CascadeOrder must report CatalogIncomplete with 3 repos, got %+v", casc)
+	}
+}
+
+// TestQuery_CaseEquivalentProvidersAndShortAliasResolution proves Ada review
+// finding #4: case-equivalent provider/consumer IDs unify cleanly without
+// dropping transitive consumers, and short "digitalocean" resolves canonically.
+func TestQuery_CaseEquivalentProvidersAndShortAliasResolution(t *testing.T) {
+	t.Parallel()
+	cat := &Catalog{
+		Edges: []Edge{
+			{ConsumerRepo: "GoCodeAlone/Workflow", ConsumerPath: "go.mod", Provider: "github.com/gocodealone/modular", ProviderRepo: "gocodealone/modular", Version: "v1.13.4", Kind: KindGoModule, Scope: ScopeRuntime},
+			{ConsumerRepo: "GoCodeAlone/app-downstream", ConsumerPath: "go.mod", Provider: "github.com/gocodealone/workflow", ProviderRepo: "gocodealone/workflow", Version: "v0.93.0", Kind: KindGoModule, Scope: ScopeRuntime},
+			{ConsumerRepo: "GoCodeAlone/do-consumer", ConsumerPath: "wfctl.yaml", Provider: "GoCodeAlone/workflow-plugin-digitalocean", ProviderRepo: "GoCodeAlone/workflow-plugin-digitalocean", Version: "v2.2.0", Kind: KindWfctlPlugin, Scope: ScopeRuntime},
+		},
+	}
+	cat.Normalize()
+
+	rev := ReverseDeps(cat, "GoCodeAlone/modular", QueryOptions{})
+	if len(rev.DirectConsumers) != 1 || rev.DirectConsumers[0].Repo != "GoCodeAlone/workflow" {
+		t.Fatalf("DirectConsumers = %+v, want [GoCodeAlone/workflow]", rev.DirectConsumers)
+	}
+	if !reflect.DeepEqual(rev.TransitiveConsumers, []string{"GoCodeAlone/app-downstream"}) {
+		t.Fatalf("case-equivalent transitive consumer dropped: got %v, want [GoCodeAlone/app-downstream]", rev.TransitiveConsumers)
+	}
+
+	casc := CascadeOrder(cat, "GoCodeAlone/modular", QueryOptions{})
+	wantWaves := []CascadeWave{
+		{Wave: 1, Repos: []string{"GoCodeAlone/workflow"}},
+		{Wave: 2, Repos: []string{"GoCodeAlone/app-downstream"}},
+	}
+	if !reflect.DeepEqual(casc.Waves, wantWaves) {
+		t.Fatalf("case-equivalent CascadeOrder waves = %+v, want %+v", casc.Waves, wantWaves)
+	}
+
+	// Short "digitalocean" target must match canonical GoCodeAlone/workflow-plugin-digitalocean.
+	doRev := ReverseDeps(cat, "digitalocean", QueryOptions{})
+	if len(doRev.DirectConsumers) != 1 || doRev.DirectConsumers[0].Repo != "GoCodeAlone/do-consumer" {
+		t.Fatalf("short digitalocean alias failed to match consumer: %+v", doRev)
+	}
+	if got := ResolveShortProviderRepo("digitalocean"); got != "GoCodeAlone/workflow-plugin-digitalocean" {
+		t.Fatalf("ResolveShortProviderRepo(digitalocean) = %q, want GoCodeAlone/workflow-plugin-digitalocean", got)
 	}
 }

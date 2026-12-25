@@ -59,6 +59,17 @@ func WriteMarkdown(w io.Writer, cat *Catalog) error {
 	// Summary section.
 	b.WriteString("## Summary\n\n")
 	fmt.Fprintf(&b, "- **Source mode:** `%s` (schema v%d)\n", copyCat.SourceMode, copyCat.SchemaVersion)
+	if copyCat.Census.Status == "complete" {
+		fmt.Fprintf(&b, "- **Organization census:** %s — %d credential-visible repositories (authenticated visibility only).\n", escapeMD(copyCat.Census.Organization), *copyCat.Census.Expected)
+		for _, d := range sortedMapKeys(copyCat.Census.Dispositions) {
+			fmt.Fprintf(&b, "  - %s: %d\n", escapeMD(d), copyCat.Census.Dispositions[d])
+		}
+	} else {
+		b.WriteString("- **WARNING: organization census unknown**; local default-branch observations are not proof of current organization coverage.\n")
+	}
+	if copyCat.Summary.ReposIncomplete > 0 {
+		b.WriteString("- **WARNING: incomplete repository scan.** Missing dependencies may exist.\n")
+	}
 	fmt.Fprintf(&b, "- **Repositories:** %d total (%d scanned, %d incomplete, %d excluded)\n",
 		copyCat.Summary.ReposTotal, copyCat.Summary.ReposScanned, copyCat.Summary.ReposIncomplete, copyCat.Summary.ReposExcluded)
 	fmt.Fprintf(&b, "- **Edges:** %d total across %d consumer(s) and %d provider(s)\n",
@@ -195,8 +206,15 @@ func WriteMarkdown(w io.Writer, cat *Catalog) error {
 // WriteFileAtomic writes data to a temporary file in targetPath's directory and
 // renames it atomically so partial writes or symlinks cannot corrupt outputs.
 func WriteFileAtomic(targetPath string, data []byte, perm os.FileMode) error {
+	if info, err := os.Lstat(targetPath); err == nil {
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular output target %q (mode %s)", targetPath, info.Mode())
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
 	dir := filepath.Dir(targetPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".deps-tmp-*")

@@ -1,8 +1,6 @@
 package deps
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -10,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	wfconfig "github.com/GoCodeAlone/workflow/config"
 	"gopkg.in/yaml.v3"
 )
 
@@ -18,7 +17,19 @@ var (
 	goInstallRe  = regexp.MustCompile(`go\s+install\s+(github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)@([A-Za-z0-9._+-]+)`)
 	dockerArgRe  = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
 	dynamicRefRe = regexp.MustCompile(`\$\{\{.*?\}\}|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?`)
+	iacIdentRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 )
+
+// strictScalarString returns (trimmed, true) ONLY when v is an actual string
+// scalar (never formatting arbitrary YAML maps/slices via %v, which could leak
+// embedded secret tokens into edges or error messages).
+func strictScalarString(v any) (string, bool) {
+	s, ok := v.(string)
+	if !ok {
+		return "", false
+	}
+	return strings.TrimSpace(s), true
+}
 
 // knownIaCProviderRepos maps canonical IaC provider names to their GoCodeAlone
 // plugin repositories when statically identifiable.
@@ -293,7 +304,8 @@ func unquoteGoModToken(s string) string {
 	return s
 }
 
-// wfctlManifestDoc mirrors the subset of wfctl.yaml needed for dependency scanning.
+// wfctlManifestDoc mirrors the extra optional fields of wfctl.yaml alongside
+// workflow/config.WfctlManifest.
 type wfctlManifestDoc struct {
 	Version          int    `yaml:"version"`
 	MinEngineVersion string `yaml:"minEngineVersion"`
@@ -307,43 +319,23 @@ type wfctlManifestDoc struct {
 	} `yaml:"plugins"`
 }
 
-// wfctlLockfileDoc mirrors the subset of .wfctl-lock.yaml needed for dependency scanning.
-type wfctlLockfileDoc struct {
-	Version           int                        `yaml:"version"`
-	SourceManifestSHA string                     `yaml:"source_manifest_sha256"`
-	LockfileSHA       string                     `yaml:"lockfile_sha256"`
-	MinEngineVersion  string                     `yaml:"min_engine_version"`
-	Plugins           map[string]wfctlLockPlugin `yaml:"plugins"`
-}
-
-type wfctlLockPlugin struct {
-	Version   string                       `yaml:"version"`
-	Source    string                       `yaml:"source"`
-	SHA256    string                       `yaml:"sha256"`
-	Platforms map[string]wfctlLockPlatform `yaml:"platforms"`
-}
-
-type wfctlLockPlatform struct {
-	URL    string `yaml:"url"`
-	SHA256 string `yaml:"sha256"`
-}
-
-// ParsedWfctlManifest keeps structured fields for lockfile reconciliation.
+// ParsedWfctlManifest keeps structured fields for canonical lockfile reconciliation.
 type ParsedWfctlManifest struct {
 	RelPath          string
-	RawSHA256        string
+	Config           *wfconfig.WfctlManifest
 	MinEngineVersion string
 	Plugins          map[string]string // normalized plugin name -> version
 }
 
-// ParsedWfctlLockfile keeps structured fields for lockfile reconciliation.
+// ParsedWfctlLockfile keeps structured fields for canonical lockfile reconciliation.
 type ParsedWfctlLockfile struct {
-	RelPath           string
-	SourceManifestSHA string
-	Plugins           map[string]string // normalized plugin name -> version
+	RelPath string
+	Config  *wfconfig.WfctlLockfile
+	Plugins map[string]string // normalized plugin name -> version
 }
 
-// ParseWfctlManifest parses a wfctl.yaml project manifest.
+// ParseWfctlManifest parses a wfctl.yaml project manifest using workflow/config's
+// canonical manifest schema so provenance checks align with wfctl.
 func ParseWfctlManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data []byte) ([]Edge, []Issue, *ParsedWfctlManifest) {
 	scope := ClassifyScope(relPath, ScopeRuntime)
 	var doc wfctlManifestDoc
@@ -353,14 +345,23 @@ func ParseWfctlManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data
 			Code:         "manifest_parse_error",
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
-			Message:      fmt.Sprintf("parse wfctl.yaml: %v", err),
+			Message:      "invalid YAML syntax in wfctl.yaml",
+		}}, nil
+	}
+	var canonical wfconfig.WfctlManifest
+	if err := yaml.Unmarshal(data, &canonical); err != nil {
+		return nil, []Issue{{
+			Severity:     SeverityError,
+			Code:         "manifest_parse_error",
+			ConsumerRepo: consumerRepo,
+			ConsumerPath: relPath,
+			Message:      "invalid canonical wfctl.yaml schema",
 		}}, nil
 	}
 
-	sum := sha256.Sum256(data)
 	parsed := &ParsedWfctlManifest{
 		RelPath:          relPath,
-		RawSHA256:        hex.EncodeToString(sum[:]),
+		Config:           &canonical,
 		MinEngineVersion: strings.TrimSpace(doc.MinEngineVersion),
 		Plugins:          make(map[string]string, len(doc.Plugins)),
 	}
@@ -406,10 +407,13 @@ func ParseWfctlManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data
 		parsed.Plugins[name] = ver
 		providerRepo := inferPluginProviderRepo(name, src)
 		provider := providerRepo
+		edgeScope := scope
 		if provider == "" {
 			provider = name
+			if edgeScope != ScopeExample && edgeScope != ScopeHistorical {
+				edgeScope = ScopeUnverified
+			}
 		}
-		edgeScope := scope
 		if ver == "" || strings.EqualFold(ver, "latest") || dynamicRefRe.MatchString(ver) {
 			if edgeScope != ScopeExample && edgeScope != ScopeHistorical {
 				edgeScope = ScopeUnverified
@@ -419,7 +423,7 @@ func ParseWfctlManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data
 				Code:         "unverified_plugin_version",
 				ConsumerRepo: consumerRepo,
 				ConsumerPath: relPath,
-				Message:      fmt.Sprintf("plugin %q has unpinned or dynamic version %q", name, ver),
+				Message:      fmt.Sprintf("plugin %q has unpinned or dynamic version", name),
 			})
 		}
 		edges = append(edges, Edge{
@@ -441,28 +445,29 @@ func ParseWfctlManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data
 	return edges, issues, parsed
 }
 
-// ParseWfctlLockfile parses a .wfctl-lock.yaml lockfile.
+// ParseWfctlLockfile parses a .wfctl-lock.yaml lockfile using workflow/config's
+// canonical lockfile schema and preserves all per-platform SHA-256 digests.
 func ParseWfctlLockfile(consumerRepo, relPath, sourceRef, sourceSHA string, data []byte) ([]Edge, []Issue, *ParsedWfctlLockfile) {
 	scope := ClassifyScope(relPath, ScopeRuntime)
-	var doc wfctlLockfileDoc
-	if err := yaml.Unmarshal(data, &doc); err != nil {
+	var canonical wfconfig.WfctlLockfile
+	if err := yaml.Unmarshal(data, &canonical); err != nil {
 		return nil, []Issue{{
 			Severity:     SeverityError,
 			Code:         "manifest_parse_error",
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
-			Message:      fmt.Sprintf("parse .wfctl-lock.yaml: %v", err),
+			Message:      "invalid YAML syntax in .wfctl-lock.yaml",
 		}}, nil
 	}
 
 	parsed := &ParsedWfctlLockfile{
-		RelPath:           relPath,
-		SourceManifestSHA: strings.TrimSpace(doc.SourceManifestSHA),
-		Plugins:           make(map[string]string, len(doc.Plugins)),
+		RelPath: relPath,
+		Config:  &canonical,
+		Plugins: make(map[string]string, len(canonical.Plugins)),
 	}
 
-	names := make([]string, 0, len(doc.Plugins))
-	for name := range doc.Plugins {
+	names := make([]string, 0, len(canonical.Plugins))
+	for name := range canonical.Plugins {
 		names = append(names, name)
 	}
 	sort.Strings(names)
@@ -470,34 +475,51 @@ func ParseWfctlLockfile(consumerRepo, relPath, sourceRef, sourceSHA string, data
 	var edges []Edge
 	var issues []Issue
 	for _, name := range names {
-		p := doc.Plugins[name]
+		p := canonical.Plugins[name]
 		ver := strings.TrimSpace(p.Version)
 		src := SanitizeRef(strings.TrimSpace(p.Source))
 		parsed.Plugins[name] = ver
 		providerRepo := inferPluginProviderRepo(name, src)
 		provider := providerRepo
+		edgeScope := scope
 		if provider == "" {
 			provider = name
+			if edgeScope != ScopeExample && edgeScope != ScopeHistorical {
+				edgeScope = ScopeUnverified
+			}
 		}
-		digest := strings.TrimSpace(p.SHA256)
-		note := ""
+
 		if len(p.Platforms) > 0 {
 			platKeys := make([]string, 0, len(p.Platforms))
 			for k := range p.Platforms {
 				platKeys = append(platKeys, k)
 			}
 			sort.Strings(platKeys)
-			if digest == "" {
-				// Record deterministic sorted platform digest summary if single platform or note count.
-				if len(platKeys) == 1 && p.Platforms[platKeys[0]].SHA256 != "" {
-					digest = "sha256:" + strings.TrimPrefix(strings.ToLower(strings.TrimSpace(p.Platforms[platKeys[0]].SHA256)), "sha256:")
-				} else {
-					note = fmt.Sprintf("platforms=%s", strings.Join(platKeys, ","))
-				}
+			for _, pk := range platKeys {
+				plat := p.Platforms[pk]
+				digest := normalizeSHA256Digest(plat.SHA256)
+				edges = append(edges, Edge{
+					ConsumerRepo: consumerRepo,
+					ConsumerPath: relPath,
+					SourceRef:    sourceRef,
+					SourceSHA:    sourceSHA,
+					Provider:     provider,
+					ProviderRepo: providerRepo,
+					Version:      ver,
+					Digest:       digest,
+					Kind:         KindWfctlLock,
+					Scope:        edgeScope,
+					Provenance: Provenance{
+						Parser: ".wfctl-lock.yaml",
+						Field:  fmt.Sprintf("plugins.%s.platforms.%s", name, pk),
+						Note:   "platform=" + pk,
+					},
+				})
 			}
-		} else if digest != "" && !strings.HasPrefix(strings.ToLower(digest), "sha256:") {
-			digest = "sha256:" + strings.ToLower(digest)
+			continue
 		}
+
+		digest := normalizeSHA256Digest(p.SHA256)
 		edges = append(edges, Edge{
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
@@ -508,32 +530,42 @@ func ParseWfctlLockfile(consumerRepo, relPath, sourceRef, sourceSHA string, data
 			Version:      ver,
 			Digest:       digest,
 			Kind:         KindWfctlLock,
-			Scope:        scope,
+			Scope:        edgeScope,
 			Provenance: Provenance{
 				Parser: ".wfctl-lock.yaml",
 				Field:  fmt.Sprintf("plugins.%s", name),
-				Note:   note,
 			},
 		})
 	}
 	return edges, issues, parsed
 }
 
+func normalizeSHA256Digest(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	return "sha256:" + strings.TrimPrefix(s, "sha256:")
+}
+
 // ReconcileWfctlPair checks a paired wfctl.yaml and .wfctl-lock.yaml in the
-// same directory for manifest SHA provenance drift and plugin version mismatches.
+// same directory using workflow/config's canonical ValidateWfctlLockfileProvenance
+// plus per-plugin version/set parity checks.
 func ReconcileWfctlPair(consumerRepo string, manifest *ParsedWfctlManifest, lock *ParsedWfctlLockfile) []Issue {
 	if manifest == nil || lock == nil {
 		return nil
 	}
 	var issues []Issue
-	if lock.SourceManifestSHA != "" && !strings.EqualFold(lock.SourceManifestSHA, manifest.RawSHA256) {
-		issues = append(issues, Issue{
-			Severity:     SeverityWarning,
-			Code:         "wfctl_lock_manifest_sha_mismatch",
-			ConsumerRepo: consumerRepo,
-			ConsumerPath: lock.RelPath,
-			Message:      fmt.Sprintf("lockfile source_manifest_sha256 (%s) does not match %s sha256 (%s)", lock.SourceManifestSHA, manifest.RelPath, manifest.RawSHA256),
-		})
+	if manifest.Config != nil && lock.Config != nil {
+		if err := wfconfig.ValidateWfctlLockfileProvenance(manifest.Config, lock.Config); err != nil {
+			issues = append(issues, Issue{
+				Severity:     SeverityWarning,
+				Code:         "wfctl_lock_manifest_sha_mismatch",
+				ConsumerRepo: consumerRepo,
+				ConsumerPath: lock.RelPath,
+				Message:      fmt.Sprintf("canonical lockfile provenance check failed for %s: %v", lock.RelPath, err),
+			})
+		}
 	}
 	allNames := make(map[string]struct{}, len(manifest.Plugins)+len(lock.Plugins))
 	for k := range manifest.Plugins {
@@ -589,11 +621,7 @@ func inferPluginProviderRepo(name, source string) string {
 	if repo := NormalizeGitHubProviderRepo(source); repo != "" {
 		return repo
 	}
-	cleanName := strings.TrimSpace(name)
-	if strings.HasPrefix(cleanName, "workflow-plugin-") {
-		return "GoCodeAlone/" + cleanName
-	}
-	return ""
+	return ResolveShortProviderRepo(name)
 }
 
 // pluginJSONDoc captures the dependency-relevant fields of plugin.json.
@@ -618,7 +646,7 @@ func ParsePluginJSON(consumerRepo, relPath, sourceRef, sourceSHA string, data []
 			Code:         "manifest_parse_error",
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
-			Message:      fmt.Sprintf("parse plugin.json: %v", err),
+			Message:      "invalid JSON syntax in plugin.json",
 		}}, ""
 	}
 	var edges []Edge
@@ -751,7 +779,7 @@ func ParseGitHubWorkflow(consumerRepo, relPath, sourceRef, sourceSHA string, dat
 			Code:         "manifest_parse_error",
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
-			Message:      fmt.Sprintf("parse workflow YAML: %v", err),
+			Message:      "invalid YAML syntax in GitHub workflow file",
 		}}
 	}
 
@@ -808,8 +836,7 @@ func ParseGitHubWorkflow(consumerRepo, relPath, sourceRef, sourceSHA string, dat
 				actionBase := strings.SplitN(uses, "@", 2)[0]
 				if strings.EqualFold(actionBase, "GoCodeAlone/setup-wfctl") {
 					if rawVer, ok := step.With["version"]; ok {
-						ver := strings.TrimSpace(fmt.Sprintf("%v", rawVer))
-						if ver != "" {
+						if ver, okStr := strictScalarString(rawVer); okStr && ver != "" {
 							pinScope := scope
 							if strings.EqualFold(ver, "latest") || dynamicRefRe.MatchString(ver) {
 								if pinScope != ScopeExample && pinScope != ScopeHistorical {
@@ -820,7 +847,7 @@ func ParseGitHubWorkflow(consumerRepo, relPath, sourceRef, sourceSHA string, dat
 									Code:         "unverified_cli_pin",
 									ConsumerRepo: consumerRepo,
 									ConsumerPath: relPath,
-									Message:      fmt.Sprintf("jobs.%s.steps[%d] setup-wfctl uses unpinned/dynamic version %q", jobID, idx, ver),
+									Message:      fmt.Sprintf("jobs.%s.steps[%d] setup-wfctl uses unpinned or dynamic version", jobID, idx),
 								})
 							}
 							edges = append(edges, Edge{
@@ -842,8 +869,7 @@ func ParseGitHubWorkflow(consumerRepo, relPath, sourceRef, sourceSHA string, dat
 					}
 				} else if strings.EqualFold(actionBase, "actions/setup-go") {
 					if rawVer, ok := step.With["go-version"]; ok {
-						ver := strings.TrimSpace(fmt.Sprintf("%v", rawVer))
-						if ver != "" && !dynamicRefRe.MatchString(ver) {
+						if ver, okStr := strictScalarString(rawVer); okStr && ver != "" && !dynamicRefRe.MatchString(ver) {
 							edges = append(edges, Edge{
 								ConsumerRepo: consumerRepo,
 								ConsumerPath: relPath,
@@ -1046,7 +1072,16 @@ func parseOCIImageRef(consumerRepo, relPath, sourceRef, sourceSHA string, scope 
 	img := SanitizeRef(strings.TrimSpace(rawImg))
 	edgeScope := scope
 	var iss *Issue
-	if dynamicRefRe.MatchString(img) {
+	if img == "" {
+		if edgeScope != ScopeExample && edgeScope != ScopeHistorical {
+			edgeScope = ScopeUnverified
+		}
+		iss = &Issue{
+			Severity: SeverityWarning, Code: "unverified_oci_ref",
+			ConsumerRepo: consumerRepo, ConsumerPath: relPath,
+			Message: fmt.Sprintf("%s contains an empty or invalid image reference (discarded)", field),
+		}
+	} else if dynamicRefRe.MatchString(img) {
 		if edgeScope != ScopeExample && edgeScope != ScopeHistorical {
 			edgeScope = ScopeUnverified
 		}
@@ -1136,14 +1171,12 @@ func ParseIaCManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data [
 	scope := ClassifyScope(relPath, ScopeRuntime)
 	var doc iacManifestDoc
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		// Non-standard YAML or multi-doc template: emit an info/warning only if
-		// it looked explicitly like an infra/compose manifest.
 		return nil, []Issue{{
-			Severity:     SeverityWarning,
+			Severity:     SeverityError,
 			Code:         "manifest_parse_error",
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
-			Message:      fmt.Sprintf("parse IaC/compose YAML: %v", err),
+			Message:      "invalid YAML syntax in IaC/compose manifest",
 		}}
 	}
 
@@ -1155,13 +1188,21 @@ func ParseIaCManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data [
 		if p == "" {
 			return
 		}
-		edgeScope := scope
-		if dynamicRefRe.MatchString(p) {
-			if edgeScope != ScopeExample && edgeScope != ScopeHistorical {
-				edgeScope = ScopeUnverified
-			}
+		if !iacIdentRe.MatchString(p) {
+			issues = append(issues, Issue{
+				Severity:     SeverityWarning,
+				Code:         "invalid_iac_field",
+				ConsumerRepo: consumerRepo,
+				ConsumerPath: relPath,
+				Message:      fmt.Sprintf("%s contains invalid or dynamic provider identifier", field),
+			})
+			return
 		}
 		provRepo := knownIaCProviderRepos[p]
+		edgeScope := scope
+		if provRepo == "" && edgeScope != ScopeExample && edgeScope != ScopeHistorical {
+			edgeScope = ScopeUnverified
+		}
 		edges = append(edges, Edge{
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
@@ -1182,35 +1223,72 @@ func ParseIaCManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data [
 		switch strings.TrimSpace(mod.Type) {
 		case "iac.provider":
 			if raw, ok := mod.Config["provider"]; ok {
-				emitProvider(fmt.Sprintf("%v", raw), fmt.Sprintf("modules[%s].config.provider", mod.Name))
+				if val, okStr := strictScalarString(raw); okStr {
+					emitProvider(val, fmt.Sprintf("modules[%s].config.provider", mod.Name))
+				} else {
+					issues = append(issues, Issue{
+						Severity:     SeverityWarning,
+						Code:         "invalid_iac_field",
+						ConsumerRepo: consumerRepo,
+						ConsumerPath: relPath,
+						Message:      fmt.Sprintf("modules[%s].config.provider is not a scalar string", mod.Name),
+					})
+				}
 			}
 		case "iac.state":
 			if raw, ok := mod.Config["backend"]; ok {
-				backend := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", raw)))
-				if backend != "" {
-					edges = append(edges, Edge{
+				val, okStr := strictScalarString(raw)
+				if !okStr {
+					issues = append(issues, Issue{
+						Severity:     SeverityWarning,
+						Code:         "invalid_iac_field",
 						ConsumerRepo: consumerRepo,
 						ConsumerPath: relPath,
-						SourceRef:    sourceRef,
-						SourceSHA:    sourceSHA,
-						Provider:     "iac.state:" + backend,
-						Kind:         KindIaCStateBackend,
-						Scope:        scope,
-						Provenance: Provenance{
-							Parser: "iac-manifest",
-							Field:  fmt.Sprintf("modules[%s].config.backend", mod.Name),
-						},
+						Message:      fmt.Sprintf("modules[%s].config.backend is not a scalar string", mod.Name),
 					})
+				} else {
+					backend := strings.ToLower(val)
+					if backend != "" && !iacIdentRe.MatchString(backend) {
+						issues = append(issues, Issue{
+							Severity:     SeverityWarning,
+							Code:         "invalid_iac_field",
+							ConsumerRepo: consumerRepo,
+							ConsumerPath: relPath,
+							Message:      fmt.Sprintf("modules[%s].config.backend contains invalid backend identifier", mod.Name),
+						})
+					} else if backend != "" {
+						edges = append(edges, Edge{
+							ConsumerRepo: consumerRepo,
+							ConsumerPath: relPath,
+							SourceRef:    sourceRef,
+							SourceSHA:    sourceSHA,
+							Provider:     "iac.state:" + backend,
+							Kind:         KindIaCStateBackend,
+							Scope:        scope,
+							Provenance: Provenance{
+								Parser: "iac-manifest",
+								Field:  fmt.Sprintf("modules[%s].config.backend", mod.Name),
+							},
+						})
+					}
 				}
 			}
 		}
 		if rawImg, ok := mod.Config["image"]; ok {
-			if img := strings.TrimSpace(fmt.Sprintf("%v", rawImg)); img != "" && img != "<nil>" {
+			if img, okStr := strictScalarString(rawImg); okStr && img != "" {
 				e, iss := parseOCIImageRef(consumerRepo, relPath, sourceRef, sourceSHA, scope, img, "iac-manifest", fmt.Sprintf("modules[%s].config.image", mod.Name))
 				edges = append(edges, e)
 				if iss != nil {
 					issues = append(issues, *iss)
 				}
+			} else if !okStr && rawImg != nil {
+				issues = append(issues, Issue{
+					Severity:     SeverityWarning,
+					Code:         "invalid_iac_field",
+					ConsumerRepo: consumerRepo,
+					ConsumerPath: relPath,
+					Message:      fmt.Sprintf("modules[%s].config.image is not a scalar string", mod.Name),
+				})
 			}
 		}
 	}

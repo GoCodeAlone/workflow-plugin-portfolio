@@ -2,7 +2,9 @@ package visibility
 
 import (
 	"context"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -43,5 +45,42 @@ func TestAssertTargetPrivateUnknownRepoReturnsError(t *testing.T) {
 func TestAssertTargetPrivateEmptyTargetReturnsError(t *testing.T) {
 	if err := AssertTargetPrivate(context.Background(), ""); err == nil {
 		t.Fatal("expected error for empty target, got nil")
+	}
+}
+
+func TestAssertTargetPrivateExplicitGitHubHostAndIdentity(t *testing.T) {
+	bin := t.TempDir()
+	// Alternate enterprise host reports PRIVATE for the same owner/name.
+	// Explicit github.com host reports the actual PUBLIC repo.
+	script := `#!/bin/sh
+if [ "$1" = repo ] && [ "$2" = view ]; then
+case "$3" in
+github.com/GoCodeAlone/public) printf '%s\n' '{"visibility":"PUBLIC","nameWithOwner":"GoCodeAlone/public"}';;
+github.com/GoCodeAlone/private) printf '%s\n' '{"visibility":"PRIVATE","nameWithOwner":"GoCodeAlone/private"}';;
+github.com/GoCodeAlone/mismatch) printf '%s\n' '{"visibility":"PRIVATE","nameWithOwner":"GoCodeAlone/other"}';;
+*) printf '%s\n' '{"visibility":"PRIVATE","nameWithOwner":"GoCodeAlone/private"}';;
+esac
+else exit 1
+fi
+`
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_HOST", "enterprise.example.invalid")
+	for _, tc := range []struct {
+		repo    string
+		private bool
+	}{
+		{"GoCodeAlone/public", false},
+		{"GoCodeAlone/private", true},
+		{"GoCodeAlone/mismatch", false},
+	} {
+		t.Run(tc.repo, func(t *testing.T) {
+			err := AssertTargetPrivate(t.Context(), tc.repo)
+			if (err == nil) != tc.private {
+				t.Errorf("visibility of exact github.com target: %v", err)
+			}
+		})
 	}
 }

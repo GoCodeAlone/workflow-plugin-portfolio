@@ -72,6 +72,9 @@ type ReverseResult struct {
 	TransitiveConsumers []string          `json:"transitive_consumers,omitempty"`
 	MatchedEdges        []Edge            `json:"matched_edges"`
 	FilteredOutEdges    int               `json:"filtered_out_edges"`
+	CatalogIncomplete   bool              `json:"catalog_incomplete,omitempty"`
+	Census              CensusSummary     `json:"census"`
+	IncompleteRepos     []string          `json:"incomplete_repos,omitempty"`
 }
 
 // CascadeWave is one deterministic topological wave in a release cascade.
@@ -84,13 +87,16 @@ type CascadeWave struct {
 // upstream target through all reachable downstream repositories, plus any
 // detected dependency cycles.
 type CascadeResult struct {
-	Target           string        `json:"target"`
-	SeedRepos        []string      `json:"seed_repos,omitempty"`
-	Waves            []CascadeWave `json:"waves"`
-	Cycles           [][]string    `json:"cycles,omitempty"`
-	BlockedByCycles  []string      `json:"blocked_by_cycles,omitempty"`
-	TotalDownstream  int           `json:"total_downstream"`
-	FilteredOutEdges int           `json:"filtered_out_edges"`
+	Target            string        `json:"target"`
+	SeedRepos         []string      `json:"seed_repos,omitempty"`
+	Waves             []CascadeWave `json:"waves"`
+	Cycles            [][]string    `json:"cycles,omitempty"`
+	BlockedByCycles   []string      `json:"blocked_by_cycles,omitempty"`
+	TotalDownstream   int           `json:"total_downstream"`
+	FilteredOutEdges  int           `json:"filtered_out_edges"`
+	CatalogIncomplete bool          `json:"catalog_incomplete,omitempty"`
+	Census            CensusSummary `json:"census"`
+	IncompleteRepos   []string      `json:"incomplete_repos,omitempty"`
 }
 
 // TargetMatchesEdge reports whether target identifies the upstream provider of e.
@@ -118,6 +124,13 @@ func TargetMatchesEdge(target string, e Edge) bool {
 	if normTarget := strings.ToLower(NormalizeGitHubProviderRepo(target)); normTarget != "" && provRepo != "" && normTarget == provRepo {
 		return true
 	}
+	// Short alias resolution (e.g. "digitalocean" -> GoCodeAlone/workflow-plugin-digitalocean & iac.provider:digitalocean).
+	if shortRepo := strings.ToLower(ResolveShortProviderRepo(target)); shortRepo != "" && provRepo != "" && shortRepo == provRepo {
+		return true
+	}
+	if prov == "iac.provider:"+t {
+		return true
+	}
 	// Basename match for single-segment targets (e.g. "workflow" or "workflow-plugin-digitalocean").
 	if !strings.Contains(t, "/") && provRepo != "" {
 		if idx := strings.LastIndexByte(provRepo, '/'); idx >= 0 {
@@ -130,6 +143,54 @@ func TargetMatchesEdge(target string, e Edge) bool {
 	return false
 }
 
+// canonicalDisplayMap builds a deterministic lowercase-key -> display-name map
+// so case-equivalent repository names (e.g. GoCodeAlone/Workflow vs
+// gocodealone/workflow) always collapse into a single graph node.
+func canonicalDisplayMap(cat *Catalog) map[string]string {
+	display := make(map[string]string)
+	register := func(raw string) {
+		if raw == "" {
+			return
+		}
+		norm := canonicalOrgCasing(raw)
+		key := strings.ToLower(norm)
+		if prev, ok := display[key]; !ok || norm < prev {
+			display[key] = norm
+		}
+	}
+	if cat != nil {
+		for _, r := range cat.Repos {
+			register(r.Repo)
+		}
+		for _, e := range cat.Edges {
+			register(e.ConsumerRepo)
+			register(e.ProviderRepo)
+		}
+	}
+	return display
+}
+
+func displayForKey(display map[string]string, key string) string {
+	if name, ok := display[key]; ok {
+		return name
+	}
+	return key
+}
+
+func incompleteReposOf(cat *Catalog) []string {
+	if cat == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range cat.Repos {
+		if r.Status == StatusIncomplete {
+			out = append(out, r.Repo)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // ReverseDeps finds all direct and transitive downstream consumers of target
 // within cat according to opts. Results are sorted deterministically.
 func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
@@ -137,6 +198,13 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 	if cat == nil || res.Target == "" {
 		return res
 	}
+	res.IncompleteRepos = incompleteReposOf(cat)
+	res.Census = cat.Census
+	if res.Census.Status == "" {
+		res.Census.Status = "unknown"
+		res.Census.Scope = "local_only_or_unknown"
+	}
+	res.CatalogIncomplete = len(res.IncompleteRepos) > 0 || res.Census.Status != "complete"
 
 	// Filter eligible edges and collect direct matches.
 	var eligible []Edge
@@ -162,7 +230,8 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 	sort.Slice(matched, func(i, j int) bool { return edgeLess(matched[i], matched[j]) })
 	res.MatchedEdges = matched
 
-	// Summarize direct consumers.
+	// Summarize direct consumers keyed case-insensitively.
+	display := canonicalDisplayMap(cat)
 	type agg struct {
 		versions map[string]struct{}
 		kinds    map[EdgeKind]struct{}
@@ -175,7 +244,8 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 		if e.ConsumerRepo == "" || strings.EqualFold(e.ConsumerRepo, e.ProviderRepo) {
 			continue
 		}
-		a, ok := directMap[e.ConsumerRepo]
+		ckey := strings.ToLower(canonicalOrgCasing(e.ConsumerRepo))
+		a, ok := directMap[ckey]
 		if !ok {
 			a = &agg{
 				versions: make(map[string]struct{}),
@@ -183,7 +253,7 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 				scopes:   make(map[EdgeScope]struct{}),
 				paths:    make(map[string]struct{}),
 			}
-			directMap[e.ConsumerRepo] = a
+			directMap[ckey] = a
 		}
 		a.count++
 		if e.Version != "" {
@@ -196,24 +266,26 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 		}
 	}
 
-	directRepos := make([]string, 0, len(directMap))
-	for repo := range directMap {
-		directRepos = append(directRepos, repo)
+	directKeys := make([]string, 0, len(directMap))
+	for k := range directMap {
+		directKeys = append(directKeys, k)
 	}
-	sort.Strings(directRepos)
+	sort.Slice(directKeys, func(i, j int) bool {
+		return displayForKey(display, directKeys[i]) < displayForKey(display, directKeys[j])
+	})
 
-	for _, repo := range directRepos {
-		a := directMap[repo]
+	for _, k := range directKeys {
+		a := directMap[k]
 		cs := ConsumerSummary{
-			Repo:  repo,
+			Repo:  displayForKey(display, k),
 			Edges: a.count,
 		}
 		for v := range a.versions {
 			cs.Versions = append(cs.Versions, v)
 		}
 		sort.Strings(cs.Versions)
-		for k := range a.kinds {
-			cs.Kinds = append(cs.Kinds, k)
+		for kind := range a.kinds {
+			cs.Kinds = append(cs.Kinds, kind)
 		}
 		sort.Slice(cs.Kinds, func(i, j int) bool { return cs.Kinds[i] < cs.Kinds[j] })
 		for s := range a.scopes {
@@ -227,13 +299,13 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 		res.DirectConsumers = append(res.DirectConsumers, cs)
 	}
 
-	// Compute transitive consumers via repo->downstream adjacency built from eligible edges.
+	// Compute transitive consumers via case-insensitive repo->downstream adjacency.
 	adj := buildRepoAdjacency(eligible)
-	visited := make(map[string]bool, len(directRepos))
-	queue := make([]string, 0, len(directRepos))
-	for _, r := range directRepos {
-		visited[r] = true
-		queue = append(queue, r)
+	visited := make(map[string]bool, len(directKeys))
+	queue := make([]string, 0, len(directKeys))
+	for _, k := range directKeys {
+		visited[k] = true
+		queue = append(queue, k)
 	}
 	var transitive []string
 	for len(queue) > 0 {
@@ -244,7 +316,7 @@ func ReverseDeps(cat *Catalog, target string, opts QueryOptions) ReverseResult {
 				continue
 			}
 			visited[next] = true
-			transitive = append(transitive, next)
+			transitive = append(transitive, displayForKey(display, next))
 			queue = append(queue, next)
 		}
 	}
@@ -262,7 +334,15 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 	if cat == nil || res.Target == "" {
 		return res
 	}
+	res.IncompleteRepos = incompleteReposOf(cat)
+	res.Census = cat.Census
+	if res.Census.Status == "" {
+		res.Census.Status = "unknown"
+		res.Census.Scope = "local_only_or_unknown"
+	}
+	res.CatalogIncomplete = len(res.IncompleteRepos) > 0 || res.Census.Status != "complete"
 
+	display := canonicalDisplayMap(cat)
 	var eligible []Edge
 	directDownstream := make(map[string]bool)
 	seedReposSet := make(map[string]bool)
@@ -281,17 +361,17 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 		eligible = append(eligible, e)
 		if TargetMatchesEdge(res.Target, e) {
 			if e.ProviderRepo != "" {
-				seedReposSet[e.ProviderRepo] = true
+				seedReposSet[strings.ToLower(canonicalOrgCasing(e.ProviderRepo))] = true
 			}
 			if e.ConsumerRepo != "" && !strings.EqualFold(e.ConsumerRepo, e.ProviderRepo) {
-				directDownstream[e.ConsumerRepo] = true
+				directDownstream[strings.ToLower(canonicalOrgCasing(e.ConsumerRepo))] = true
 			}
 		}
 	}
 	res.FilteredOutEdges = filteredOut
 
-	for r := range seedReposSet {
-		res.SeedRepos = append(res.SeedRepos, r)
+	for k := range seedReposSet {
+		res.SeedRepos = append(res.SeedRepos, displayForKey(display, k))
 	}
 	sort.Strings(res.SeedRepos)
 
@@ -299,15 +379,15 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 		return res
 	}
 
-	// Build full repo->downstream adjacency across eligible inter-repo edges.
+	// Build full case-insensitive repo->downstream adjacency across eligible inter-repo edges.
 	fullAdj := buildRepoAdjacency(eligible)
 
 	// Reachability BFS starting from directDownstream.
 	reachable := make(map[string]bool, len(directDownstream))
 	queue := make([]string, 0, len(directDownstream))
-	for r := range directDownstream {
-		reachable[r] = true
-		queue = append(queue, r)
+	for k := range directDownstream {
+		reachable[k] = true
+		queue = append(queue, k)
 	}
 	sort.Strings(queue)
 	for len(queue) > 0 {
@@ -315,8 +395,6 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 		queue = queue[1:]
 		for _, nxt := range fullAdj[cur] {
 			if seedReposSet[nxt] {
-				// Cycle back to the seed repo itself! Include the seed in the
-				// subgraph so Tarjan SCC reports the cycle faithfully.
 				if !reachable[nxt] {
 					reachable[nxt] = true
 					queue = append(queue, nxt)
@@ -330,12 +408,14 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 		}
 	}
 
-	// Induce the downstream subgraph (nodes in reachable, plus edges strictly within reachable).
+	// Induce the downstream subgraph using canonical lowercase keys.
 	nodes := make([]string, 0, len(reachable))
 	for n := range reachable {
 		nodes = append(nodes, n)
 	}
-	sort.Strings(nodes)
+	sort.Slice(nodes, func(i, j int) bool {
+		return displayForKey(display, nodes[i]) < displayForKey(display, nodes[j])
+	})
 
 	subAdj := make(map[string][]string, len(nodes))
 	inDegree := make(map[string]int, len(nodes))
@@ -354,24 +434,41 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 		subAdj[u] = outs
 	}
 
-	// Detect cycles via Tarjan's SCC on the induced subgraph.
-	res.Cycles = findCyclesTarjan(nodes, subAdj)
+	// Detect cycles via Tarjan's SCC on the induced subgraph and map to display names.
+	rawCycles := findCyclesTarjan(nodes, subAdj)
+	for _, cyc := range rawCycles {
+		named := make([]string, len(cyc))
+		for i, k := range cyc {
+			named[i] = displayForKey(display, k)
+		}
+		sort.Strings(named)
+		res.Cycles = append(res.Cycles, named)
+	}
+	sort.Slice(res.Cycles, func(i, j int) bool {
+		return strings.Join(res.Cycles[i], "\x00") < strings.Join(res.Cycles[j], "\x00")
+	})
 
-	// Wave-based Kahn's topological sort (lexically deterministic).
+	// Wave-based Kahn's topological sort (lexically deterministic by display name).
 	var frontier []string
 	for _, n := range nodes {
 		if inDegree[n] == 0 {
 			frontier = append(frontier, n)
 		}
 	}
-	sort.Strings(frontier)
+	sort.Slice(frontier, func(i, j int) bool {
+		return displayForKey(display, frontier[i]) < displayForKey(display, frontier[j])
+	})
 
 	emitted := make(map[string]bool, len(nodes))
 	waveNum := 1
 	for len(frontier) > 0 {
+		waveRepos := make([]string, len(frontier))
+		for i, k := range frontier {
+			waveRepos[i] = displayForKey(display, k)
+		}
 		res.Waves = append(res.Waves, CascadeWave{
 			Wave:  waveNum,
-			Repos: frontier,
+			Repos: waveRepos,
 		})
 		waveNum++
 
@@ -389,13 +486,14 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 		for n := range nextSet {
 			frontier = append(frontier, n)
 		}
-		sort.Strings(frontier)
+		sort.Slice(frontier, func(i, j int) bool {
+			return displayForKey(display, frontier[i]) < displayForKey(display, frontier[j])
+		})
 	}
 
-	// Any reachable node not emitted is in or downstream of a cycle.
 	for _, n := range nodes {
 		if !emitted[n] {
-			res.BlockedByCycles = append(res.BlockedByCycles, n)
+			res.BlockedByCycles = append(res.BlockedByCycles, displayForKey(display, n))
 		}
 	}
 	sort.Strings(res.BlockedByCycles)
@@ -403,20 +501,22 @@ func CascadeOrder(cat *Catalog, target string, opts QueryOptions) CascadeResult 
 	return res
 }
 
-// buildRepoAdjacency maps upstream ProviderRepo -> sorted unique downstream ConsumerRepos.
+// buildRepoAdjacency maps lowercase upstream ProviderRepo -> sorted unique lowercase downstream ConsumerRepos.
 func buildRepoAdjacency(edges []Edge) map[string][]string {
 	tmp := make(map[string]map[string]struct{})
 	for _, e := range edges {
 		if e.ProviderRepo == "" || e.ConsumerRepo == "" {
 			continue
 		}
-		if strings.EqualFold(e.ProviderRepo, e.ConsumerRepo) {
+		up := strings.ToLower(canonicalOrgCasing(e.ProviderRepo))
+		down := strings.ToLower(canonicalOrgCasing(e.ConsumerRepo))
+		if up == down {
 			continue
 		}
-		if tmp[e.ProviderRepo] == nil {
-			tmp[e.ProviderRepo] = make(map[string]struct{})
+		if tmp[up] == nil {
+			tmp[up] = make(map[string]struct{})
 		}
-		tmp[e.ProviderRepo][e.ConsumerRepo] = struct{}{}
+		tmp[up][down] = struct{}{}
 	}
 	adj := make(map[string][]string, len(tmp))
 	for up, downs := range tmp {

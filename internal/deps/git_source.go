@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"sort"
@@ -35,7 +34,7 @@ type TreeEntry struct {
 // git subprocesses in production while allowing tests to inject missing or
 // inaccessible repositories cleanly.
 type RepoSource interface {
-	ResolveDefaultBranch(repoPath string) (ref, sha string, err error)
+	ResolveDefaultBranch(repoPath string) (ref, sha string, authoritative bool, err error)
 	ListBlobs(repoPath, sha string) ([]TreeEntry, error)
 	ReadBlob(repoPath, oid string, maxBytes int64) ([]byte, error)
 }
@@ -44,52 +43,63 @@ type RepoSource interface {
 type GitDefaultBranchSource struct{}
 
 // ResolveDefaultBranch resolves the repository's default branch commit SHA.
-// Resolution precedence:
+//
+// Authoritative remote default refs (authoritative == true):
 //  1. refs/remotes/origin/HEAD (symbolic ref)
 //  2. refs/remotes/origin/main
 //  3. refs/remotes/origin/master
+//
+// Cached local fallback refs (authoritative == false — caller marks repo incomplete):
 //  4. refs/heads/main
 //  5. refs/heads/master
-//  6. HEAD
-func (GitDefaultBranchSource) ResolveDefaultBranch(repoPath string) (string, string, error) {
+//
+// Arbitrary HEAD (such as a checked-out scratch or feature branch) is NEVER
+// accepted as an authoritative default branch.
+func (GitDefaultBranchSource) ResolveDefaultBranch(repoPath string) (string, string, bool, error) {
 	if _, err := os.Stat(repoPath); err != nil {
 		if os.IsNotExist(err) {
-			return "", "", fmt.Errorf("repository directory not found")
+			return "", "", false, fmt.Errorf("repository directory not found")
 		}
 		if os.IsPermission(err) {
-			return "", "", fmt.Errorf("repository directory permission denied")
+			return "", "", false, fmt.Errorf("repository directory permission denied")
 		}
-		return "", "", fmt.Errorf("repository directory inaccessible")
+		return "", "", false, fmt.Errorf("repository directory inaccessible")
 	}
-	var candidates []string
-	if out, err := exec.Command("git", "-C", repoPath, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output(); err == nil {
+	var remoteCandidates []string
+	if out, err := localGit(repoPath, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").Output(); err == nil {
 		if sym := strings.TrimSpace(string(out)); sym != "" {
-			candidates = append(candidates, sym)
+			remoteCandidates = append(remoteCandidates, sym)
 		}
 	}
-	candidates = append(candidates,
+	remoteCandidates = append(remoteCandidates,
 		"refs/remotes/origin/main",
 		"refs/remotes/origin/master",
-		"refs/heads/main",
-		"refs/heads/master",
-		"HEAD",
 	)
-	for _, ref := range candidates {
-		out, err := exec.Command("git", "-C", repoPath, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+	for _, ref := range remoteCandidates {
+		out, err := localGit(repoPath, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
 		if err == nil {
 			sha := strings.TrimSpace(string(out))
 			if sha != "" {
-				return ref, sha, nil
+				return ref, sha, true, nil
 			}
 		}
 	}
-	return "", "", fmt.Errorf("no default branch or commit found")
+	for _, ref := range []string{"refs/heads/main", "refs/heads/master"} {
+		out, err := localGit(repoPath, "rev-parse", "--verify", "--quiet", ref+"^{commit}").Output()
+		if err == nil {
+			sha := strings.TrimSpace(string(out))
+			if sha != "" {
+				return ref, sha, false, nil
+			}
+		}
+	}
+	return "", "", false, fmt.Errorf("no default branch ref found (expected origin/HEAD, origin/main, origin/master, main, or master)")
 }
 
 // ListBlobs lists all regular blob entries in commit sha via `git ls-tree -r -z -l`.
 // Symlinks (mode 120000) and submodules/gitlinks (mode 160000) are skipped.
 func (GitDefaultBranchSource) ListBlobs(repoPath, sha string) ([]TreeEntry, error) {
-	out, err := exec.Command("git", "-C", repoPath, "ls-tree", "-r", "-z", "-l", sha).Output()
+	out, err := localGit(repoPath, "ls-tree", "-r", "-z", "-l", sha).Output()
 	if err != nil {
 		return nil, fmt.Errorf("git ls-tree %s: %w", sha, err)
 	}
@@ -127,7 +137,7 @@ func (GitDefaultBranchSource) ListBlobs(repoPath, sha string) ([]TreeEntry, erro
 
 // ReadBlob reads a git blob object bounded by maxBytes.
 func (GitDefaultBranchSource) ReadBlob(repoPath, oid string, maxBytes int64) ([]byte, error) {
-	cmd := exec.Command("git", "-C", repoPath, "cat-file", "blob", oid)
+	cmd := localGit(repoPath, "cat-file", "blob", oid)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -151,6 +161,10 @@ func (GitDefaultBranchSource) ReadBlob(repoPath, oid string, maxBytes int64) ([]
 
 // ScanOptions configures a deterministic workspace dependency scan.
 type ScanOptions struct {
+	// Census is the complete authenticated visible-organization inventory when available.
+	// Nil leaves local-only hints, with explicitly unknown organization coverage.
+	Census *scanner.OrgCensus
+
 	// Repos overrides workspace repo discovery when non-nil (useful for tests
 	// or when caller already ran scanner.WalkRepos).
 	Repos []scanner.Repo
@@ -196,22 +210,29 @@ func ScanWorkspace(workspaceRoot string, opts ScanOptions) (*Catalog, error) {
 		SourceMode:    SourceModeDefaultBranch,
 	}
 
-	for _, r := range repos {
-		repoKey := DeriveRepoIdentity(r.Remote, filepath.Base(r.Path))
-		if repoKey == "" {
-			repoKey = filepath.Base(r.Path)
+	targets := make([]censusTarget, 0, len(repos))
+	if opts.Census != nil {
+		targets = reconcileCensus(repos, opts.Census, cat)
+	} else {
+		for _, r := range repos {
+			key := DeriveRepoIdentity(r.Remote, filepath.Base(r.Path))
+			if key == "" {
+				key = filepath.Base(r.Path)
+			}
+			targets = append(targets, censusTarget{repo: r, key: key})
 		}
-		if opts.ArchivedRepos[repoKey] || opts.ArchivedRepos[strings.ToLower(repoKey)] {
-			cat.Repos = append(cat.Repos, RepoScan{
-				Repo:     repoKey,
-				Status:   StatusExcluded,
-				Archived: true,
-				Reason:   "archived repository excluded from active dependency scan",
-			})
+	}
+	for _, target := range targets {
+		r, repoKey := target.repo, target.key
+		if opts.Census == nil && (opts.ArchivedRepos[repoKey] || opts.ArchivedRepos[strings.ToLower(repoKey)]) {
+			cat.Repos = append(cat.Repos, RepoScan{Repo: repoKey, Status: StatusExcluded, Archived: true, Reason: "archived repository excluded from active dependency scan"})
 			continue
 		}
+		ref, sha, authoritative, err := target.ref, target.sha, true, error(nil)
+		if opts.Census == nil {
+			ref, sha, authoritative, err = src.ResolveDefaultBranch(r.Path)
+		}
 
-		ref, sha, err := src.ResolveDefaultBranch(r.Path)
 		if err != nil {
 			cat.Repos = append(cat.Repos, RepoScan{
 				Repo:   repoKey,
@@ -250,6 +271,16 @@ func ScanWorkspace(workspaceRoot string, opts ScanOptions) (*Catalog, error) {
 			Status:    StatusScanned,
 			SourceRef: ref,
 			SourceSHA: sha,
+		}
+		if !authoritative {
+			repoScan.Status = StatusIncomplete
+			repoScan.Reason = fmt.Sprintf("remote default branch ref unavailable; scanned local fallback %s", ref)
+			cat.Issues = append(cat.Issues, Issue{
+				Severity:     SeverityWarning,
+				Code:         "unverified_default_branch",
+				ConsumerRepo: repoKey,
+				Message:      fmt.Sprintf("remote default ref unavailable; scanned local fallback %s at %s", ref, sha),
+			})
 		}
 		var repoEdges []Edge
 		wfctlManifests := make(map[string]*ParsedWfctlManifest) // dir -> parsed
@@ -324,6 +355,14 @@ func ScanWorkspace(workspaceRoot string, opts ScanOptions) (*Catalog, error) {
 				edges, issues = ParseIaCManifest(repoKey, entry.Path, ref, sha, data)
 			}
 			repoEdges = append(repoEdges, edges...)
+			for _, iss := range issues {
+				if iss.Severity == SeverityError {
+					repoScan.Status = StatusIncomplete
+					if repoScan.Reason == "" {
+						repoScan.Reason = "one or more manifests failed to parse"
+					}
+				}
+			}
 			cat.Issues = append(cat.Issues, issues...)
 		}
 
@@ -357,6 +396,27 @@ func ScanWorkspace(workspaceRoot string, opts ScanOptions) (*Catalog, error) {
 		cat.Edges = append(cat.Edges, repoEdges...)
 	}
 
+	if opts.Census != nil {
+		members := make(map[string]scanner.OrgRepo, len(targets))
+		for _, target := range targets {
+			members[target.key] = target.entry
+		}
+		for i := range cat.Repos {
+			r := &cat.Repos[i]
+			if entry, ok := members[r.Repo]; ok {
+				r.CensusMember = true
+				r.CensusRef = "refs/heads/" + entry.DefaultBranch
+				r.CensusSHA = entry.DefaultSHA
+				r.Visibility = entry.Visibility
+				r.Fork = entry.Fork
+				if r.Status == StatusScanned {
+					r.Disposition = "scanned"
+				} else {
+					r.Disposition = "inaccessible_or_incomplete"
+				}
+			}
+		}
+	}
 	cat.Normalize()
 	return cat, nil
 }

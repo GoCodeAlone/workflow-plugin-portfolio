@@ -78,18 +78,25 @@ const (
 // Catalog is the root machine-readable reverse-dependency graph emitted to
 // docs/DEPENDENCIES.json.
 type Catalog struct {
-	SchemaVersion int        `json:"schema_version"`
-	SourceMode    string     `json:"source_mode"`
-	Repos         []RepoScan `json:"repos"`
-	Edges         []Edge     `json:"edges"`
-	Issues        []Issue    `json:"issues,omitempty"`
-	Summary       Summary    `json:"summary"`
+	SchemaVersion int           `json:"schema_version"`
+	SourceMode    string        `json:"source_mode"`
+	Repos         []RepoScan    `json:"repos"`
+	Edges         []Edge        `json:"edges"`
+	Issues        []Issue       `json:"issues,omitempty"`
+	Summary       Summary       `json:"summary"`
+	Census        CensusSummary `json:"census"`
 }
 
 // RepoScan captures scan provenance and completeness for one repository.
 // Local absolute filesystem paths are intentionally omitted for privacy.
 type RepoScan struct {
 	Repo             string     `json:"repo"`
+	CensusMember     bool       `json:"census_member,omitempty"`
+	CensusRef        string     `json:"census_ref,omitempty"`
+	CensusSHA        string     `json:"census_sha,omitempty"`
+	Disposition      string     `json:"disposition,omitempty"`
+	Visibility       string     `json:"visibility,omitempty"`
+	Fork             bool       `json:"fork,omitempty"`
 	Status           RepoStatus `json:"status"`
 	SourceRef        string     `json:"source_ref,omitempty"`
 	SourceSHA        string     `json:"source_sha,omitempty"`
@@ -260,6 +267,29 @@ func (c *Catalog) Normalize() {
 	s.ConsumersTotal = len(consumers)
 	s.ProvidersTotal = len(providers)
 	c.Summary = s
+	if c.Census.Status != "complete" || c.Census.Expected == nil {
+		c.Census.Status = "unknown"
+		c.Census.Scope = "local_only_or_unknown"
+		c.Census.Expected = nil
+		c.Census.Dispositions = nil
+	} else {
+		c.Census.Scope = "authenticated_credential_visible"
+		c.Census.Dispositions = map[string]int{}
+		count := 0
+		for _, r := range c.Repos {
+			if r.CensusMember {
+				count++
+				c.Census.Dispositions[r.Disposition]++
+			}
+		}
+		if count != *c.Census.Expected {
+			c.Census.Status = "unknown"
+			c.Census.Scope = "local_only_or_unknown"
+			c.Census.Expected = nil
+			c.Census.Dispositions = nil
+		}
+	}
+
 }
 
 func edgeDedupKey(e Edge) string {
@@ -343,12 +373,12 @@ func NormalizeGitHubProviderRepo(raw string) string {
 	s = strings.TrimPrefix(s, "ssh://git@")
 	s = strings.TrimPrefix(s, "git@")
 	s = strings.Replace(s, "github.com:", "github.com/", 1)
-	if strings.HasPrefix(s, "github.com/") {
-		rest := strings.TrimPrefix(s, "github.com/")
+	if strings.HasPrefix(strings.ToLower(s), "github.com/") {
+		rest := s[len("github.com/"):]
 		parts := strings.Split(rest, "/")
 		if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
 			repo := strings.TrimSuffix(parts[1], ".git")
-			return parts[0] + "/" + repo
+			return canonicalOrgCasing(parts[0] + "/" + repo)
 		}
 		return ""
 	}
@@ -357,7 +387,43 @@ func NormalizeGitHubProviderRepo(raw string) string {
 	parts := strings.Split(s, "/")
 	if len(parts) >= 2 && parts[0] != "" && parts[1] != "" && !strings.Contains(parts[0], ".") && !strings.Contains(parts[0], ":") {
 		repo := strings.TrimSuffix(parts[1], ".git")
-		return parts[0] + "/" + repo
+		return canonicalOrgCasing(parts[0] + "/" + repo)
+	}
+	return ""
+}
+
+// canonicalOrgCasing normalizes well-known organization casing (e.g.
+// "gocodealone/workflow" -> "GoCodeAlone/workflow") and lowercases the repo
+// segment so case-equivalent references unify consistently.
+func canonicalOrgCasing(ownerRepo string) string {
+	idx := strings.IndexByte(ownerRepo, '/')
+	if idx <= 0 || idx >= len(ownerRepo)-1 {
+		return ownerRepo
+	}
+	owner := ownerRepo[:idx]
+	repo := strings.ToLower(ownerRepo[idx+1:])
+	if strings.EqualFold(owner, "GoCodeAlone") {
+		owner = "GoCodeAlone"
+	} else {
+		owner = strings.ToLower(owner)
+	}
+	return owner + "/" + repo
+}
+
+// ResolveShortProviderRepo resolves canonical GoCodeAlone plugin/provider
+// repositories from short names (e.g. "digitalocean", "workflow-plugin-digitalocean").
+// Returns "" for unknown/unverified short names.
+func ResolveShortProviderRepo(name string) string {
+	clean := strings.ToLower(strings.TrimSpace(name))
+	if clean == "" {
+		return ""
+	}
+	clean = strings.TrimPrefix(clean, "iac.provider:")
+	if repo, ok := knownIaCProviderRepos[clean]; ok {
+		return repo
+	}
+	if strings.HasPrefix(clean, "workflow-plugin-") {
+		return "GoCodeAlone/" + clean
 	}
 	return ""
 }
@@ -370,12 +436,16 @@ func SanitizeRef(raw string) string {
 		return ""
 	}
 	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil {
-			u.User = nil
-			u.RawQuery = ""
-			u.Fragment = ""
-			return u.String()
+		u, err := url.Parse(s)
+		if err != nil || u.Host == "" || u.Scheme == "" || u.Opaque != "" {
+			// The original may contain credentials that could not be parsed.
+			// Never return unsanitized URL-like input.
+			return ""
 		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
 	}
 	return s
 }
@@ -385,7 +455,7 @@ func SanitizeRef(raw string) string {
 func DeriveRepoIdentity(remote, fallbackName string) string {
 	cleanRemote := SanitizeRef(remote)
 	if norm := catalog.NormalizeRepo(cleanRemote); norm != "" && strings.Contains(norm, "/") {
-		return norm
+		return canonicalOrgCasing(norm)
 	}
 	return strings.TrimSpace(fallbackName)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -25,8 +26,9 @@ Usage:
 
 Subcommands:
   deps scan <workspace-root>
-      Scan sibling repositories from their resolved default-branch commit trees
-      and write docs/DEPENDENCIES.json + docs/DEPENDENCIES.md.
+      Reconcile the authenticated GitHub organization census against sibling
+      default-branch commit trees; unavailable/stale repositories remain incomplete.
+      Write docs/DEPENDENCIES.json + docs/DEPENDENCIES.md.
       Pre-write fail-closed: aborts if the workspace repo is not PRIVATE (V7).
 
   deps reverse <workspace-root> <target>
@@ -75,9 +77,9 @@ func runDepsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	case "scan":
 		return runDepsScanCmd(ctx, subArgs, stdout, stderr)
 	case "reverse":
-		return runDepsQueryCmd("reverse", subArgs, stdout, stderr)
+		return runDepsQueryCmd(ctx, "reverse", subArgs, stdout, stderr)
 	case "cascade":
-		return runDepsQueryCmd("cascade", subArgs, stdout, stderr)
+		return runDepsQueryCmd(ctx, "cascade", subArgs, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stdout, "unknown deps subcommand %q\n", sub)
 		_, _ = fmt.Fprint(stdout, depsUsage)
@@ -128,23 +130,162 @@ func runDepsScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer
 	return runDepsScan(ctx, opts, stdout, stderr)
 }
 
-func runDepsScan(ctx context.Context, opts depsScanOptions, stdout, stderr io.Writer) int {
-	// V7: fail-closed pre-write visibility assert before writing private catalog files.
-	if !opts.skipVisibility {
-		if err := visibility.AssertTargetPrivate(ctx, opts.visibilityTarget); err != nil {
-			fmt.Fprintf(stderr, "error: pre-write visibility assert failed (V7 fail-closed, aborting write): %v\n", err)
-			return 3
+// gitOwner is the resolved checkout root, canonical GitHub origin and physical
+// directory identity. Matching the repository name alone is not sufficient:
+// a nested clone or linked worktree can have the same origin.
+type gitOwner struct {
+	root, repo string
+	info       os.FileInfo
+}
+
+// validatePrivateOutputPath checks lexical/symlink containment and the actual
+// git owner of the nearest existing ancestor, even for a future target suffix.
+// Child repos, linked worktrees and Git metadata must never receive the catalog.
+func validatePrivateOutputPath(owner gitOwner, rawTarget string) (string, error) {
+	candidate := rawTarget
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(owner.root, candidate)
+	}
+	cleanTarget := filepath.Clean(candidate)
+	rel, err := filepath.Rel(owner.root, cleanTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("output path escapes verified workspace root")
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	for _, part := range parts {
+		if strings.EqualFold(part, ".git") {
+			return "", fmt.Errorf("output path enters Git metadata")
 		}
 	}
-
-	ws := opts.workspaceRoot
-	outJSON := opts.outJSON
-	if outJSON == "" {
-		outJSON = filepath.Join(ws, "docs", "DEPENDENCIES.json")
+	cur, ancestor := owner.root, owner.root
+	for i, part := range parts {
+		cur = filepath.Join(cur, part)
+		info, lstatErr := os.Lstat(cur)
+		if os.IsNotExist(lstatErr) {
+			break
+		}
+		if lstatErr != nil {
+			return "", fmt.Errorf("inspect output path component: %w", lstatErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to write through symlink component")
+		}
+		if i == len(parts)-1 {
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("output target is not a regular file")
+			}
+			break
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("output ancestor is not a directory")
+		}
+		// Reject all nested Git metadata, including malformed or linked worktree
+		// .git files, rather than trusting git discovery to fall back to the parent.
+		if _, gitErr := os.Lstat(filepath.Join(cur, ".git")); !os.IsNotExist(gitErr) {
+			return "", fmt.Errorf("output path enters a nested Git checkout")
+		}
+		ancestor = cur
 	}
-	outMD := opts.outMD
-	if outMD == "" {
-		outMD = filepath.Join(ws, "docs", "DEPENDENCIES.md")
+	nearest, err := resolveOwningGitRepo(ancestor)
+	if err != nil || !os.SameFile(owner.info, nearest.info) || !strings.EqualFold(owner.repo, nearest.repo) {
+		return "", fmt.Errorf("output ancestor is not owned by the verified workspace checkout")
+	}
+	return cleanTarget, nil
+}
+
+// gitOwnerCommand avoids process-level Git discovery overrides. The nearest
+// checkout, not an inherited GIT_DIR or GIT_WORK_TREE, owns the output path.
+func gitOwnerCommand(dir string, args ...string) *exec.Cmd {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
+	return cmd
+}
+
+func resolveOwningGitRepo(dir string) (gitOwner, error) {
+	topOut, err := gitOwnerCommand(dir, "rev-parse", "--show-toplevel").Output()
+	if err != nil {
+		return gitOwner{}, fmt.Errorf("destination is not a Git checkout")
+	}
+	top, err := filepath.EvalSymlinks(strings.TrimSpace(string(topOut)))
+	if err != nil {
+		return gitOwner{}, fmt.Errorf("unable to resolve destination checkout root")
+	}
+	info, err := os.Stat(top)
+	if err != nil || !info.IsDir() {
+		return gitOwner{}, fmt.Errorf("destination checkout root inaccessible")
+	}
+	// Git expands insteadOf/pushInsteadOf and explicit pushurl here. Every
+	// effective origin destination must be the same canonical repository;
+	// checking only the first fetch URL would authorize a public push mirror.
+	var repo string
+	for _, args := range [][]string{
+		{"remote", "get-url", "--all", "origin"},
+		{"remote", "get-url", "--push", "--all", "origin"},
+	} {
+		remOut, err := gitOwnerCommand(top, args...).Output()
+		if err != nil {
+			return gitOwner{}, fmt.Errorf("destination Git checkout has no verifiable origin remote")
+		}
+		for _, remote := range strings.Split(strings.TrimSuffix(string(remOut), "\n"), "\n") {
+			identity := deps.GitHubCheckoutIdentity(remote)
+			if identity == "" || (repo != "" && !strings.EqualFold(repo, identity)) {
+				return gitOwner{}, fmt.Errorf("destination fetch/push URLs must identify the same canonical GitHub origin")
+			}
+			repo = identity
+		}
+	}
+	return gitOwner{root: top, repo: repo, info: info}, nil
+}
+
+func runDepsScan(ctx context.Context, opts depsScanOptions, stdout, stderr io.Writer) int {
+	ws := opts.workspaceRoot
+	rawOutJSON := opts.outJSON
+	if rawOutJSON == "" {
+		rawOutJSON = filepath.Join("docs", "DEPENDENCIES.json")
+	}
+	rawOutMD := opts.outMD
+	if rawOutMD == "" {
+		rawOutMD = filepath.Join("docs", "DEPENDENCIES.md")
+	}
+
+	// Even when the caller already performed the remote visibility assertion,
+	// prove the supplied root is the canonical checkout and both outputs belong
+	// to this exact physical root. skipVisibility is not a path/identity bypass.
+	targetRepo := strings.TrimSpace(opts.visibilityTarget)
+	owner, err := resolveOwningGitRepo(ws)
+	workspaceInfo, statErr := os.Stat(ws)
+	if targetRepo == "" || err != nil || statErr != nil || !os.SameFile(owner.info, workspaceInfo) || !strings.EqualFold(owner.repo, targetRepo) {
+		_, _ = fmt.Fprintln(stderr, "error: destination must be the exact verified workspace Git checkout (V7 fail-closed, aborting write)")
+		return 3
+	}
+	validateOutputs := func() (string, string, error) {
+		j, e := validatePrivateOutputPath(owner, rawOutJSON)
+		if e != nil {
+			return "", "", e
+		}
+		m, e := validatePrivateOutputPath(owner, rawOutMD)
+		if e != nil {
+			return "", "", e
+		}
+		return j, m, nil
+	}
+	outJSON, outMD, err := validateOutputs()
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: invalid output path (V7 containment, aborting write): %v\n", err)
+		return 3
+	}
+	if !opts.skipVisibility {
+		if err := visibility.AssertTargetPrivate(ctx, owner.repo); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: pre-write visibility assert failed (V7 fail-closed, aborting write): %v\n", err)
+			return 3
+		}
 	}
 
 	archived := opts.archivedRepos
@@ -157,44 +298,60 @@ func runDepsScan(ctx context.Context, opts depsScanOptions, stdout, stderr io.Wr
 	}
 
 	cat, err := deps.ScanWorkspace(ws, deps.ScanOptions{
+		Census:            discoverDependencyCensus(ctx, stderr),
 		Repos:             opts.repos,
 		ArchivedRepos:     archived,
 		RegistryMinEngine: regMinEng,
 		LogWriter:         stderr,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "error: dependency scan %s: %v\n", ws, err)
+		_, _ = fmt.Fprintf(stderr, "error: dependency scan %s: %v\n", ws, err)
 		return 5
 	}
 
 	var jsonBuf bytes.Buffer
 	if err := deps.WriteJSON(&jsonBuf, cat); err != nil {
-		fmt.Fprintf(stderr, "error: encode DEPENDENCIES.json: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: encode DEPENDENCIES.json: %v\n", err)
 		return 6
 	}
-	if err := deps.WriteFileAtomic(outJSON, jsonBuf.Bytes(), 0o644); err != nil {
-		fmt.Fprintf(stderr, "error: write %s: %v\n", outJSON, err)
+	// Recheck both destinations after scanning and immediately before writing.
+	// A checkout introduced while inspecting dependencies is not authorized.
+	if _, _, err := validateOutputs(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: output owner changed (V7 aborting write): %v\n", err)
+		return 3
+	}
+
+	if err := deps.WriteFileAtomic(outJSON, jsonBuf.Bytes(), 0o600); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: write %s: %v\n", outJSON, err)
 		return 6
 	}
 
 	var mdBuf bytes.Buffer
 	if err := deps.WriteMarkdown(&mdBuf, cat); err != nil {
-		fmt.Fprintf(stderr, "error: render DEPENDENCIES.md: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "error: render DEPENDENCIES.md: %v\n", err)
 		return 7
 	}
-	if err := deps.WriteFileAtomic(outMD, mdBuf.Bytes(), 0o644); err != nil {
-		fmt.Fprintf(stderr, "error: write %s: %v\n", outMD, err)
+	if _, err := validatePrivateOutputPath(owner, rawOutMD); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: output owner changed (V7 aborting write): %v\n", err)
+		return 3
+	}
+
+	if err := deps.WriteFileAtomic(outMD, mdBuf.Bytes(), 0o600); err != nil {
+		_, _ = fmt.Fprintf(stderr, "error: write %s: %v\n", outMD, err)
 		return 7
 	}
 
-	fmt.Fprintf(stdout, "deps scan: wrote %s and %s (%d repos: %d scanned, %d incomplete, %d excluded; %d edges; %d issues)\n",
+	_, _ = fmt.Fprintf(stdout, "deps scan: wrote %s and %s (%d repos: %d scanned, %d incomplete, %d excluded; %d edges; %d issues)\n",
 		outJSON, outMD,
 		cat.Summary.ReposTotal, cat.Summary.ReposScanned, cat.Summary.ReposIncomplete, cat.Summary.ReposExcluded,
 		cat.Summary.EdgesTotal, cat.Summary.IssuesTotal)
+	if cat.Census.Status != "complete" || cat.Summary.ReposIncomplete > 0 {
+		_, _ = fmt.Fprintln(stdout, "WARNING: dependency catalog is incomplete; inspect census and repository dispositions before release cascades.")
+	}
 	return 0
 }
 
-func runDepsQueryCmd(mode string, args []string, stdout, stderr io.Writer) int {
+func runDepsQueryCmd(ctx context.Context, mode string, args []string, stdout, stderr io.Writer) int {
 	var catalogPath string
 	var asJSON bool
 	var qOpts deps.QueryOptions
@@ -241,7 +398,7 @@ func runDepsQueryCmd(mode string, args []string, stdout, stderr io.Writer) int {
 	}
 	ws, target := positionals[0], positionals[1]
 
-	cat, err := loadOrScanDepsCatalog(ws, catalogPath, stderr)
+	cat, err := loadOrScanDepsCatalog(ctx, ws, catalogPath, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: load dependency catalog: %v\n", err)
 		return 8
@@ -271,33 +428,35 @@ func runDepsQueryCmd(mode string, args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		if res.FilteredOutEdges > 0 {
-			fmt.Fprintf(stdout, "Filtered out %d non-default-scope edge(s) (use --include-examples/--include-historical/--include-unverified to inspect).\n", res.FilteredOutEdges)
+			_, _ = fmt.Fprintf(stdout, "Filtered out %d non-default-scope edge(s) (use --include-examples/--include-historical/--include-unverified to inspect).\n", res.FilteredOutEdges)
 		}
+		writeDependencyCensus(stdout, res.Census, res.CatalogIncomplete, res.IncompleteRepos)
 		return 0
 
 	case "cascade":
 		res := deps.CascadeOrder(cat, target, qOpts)
 		if asJSON {
 			data, _ := json.MarshalIndent(res, "", "  ")
-			fmt.Fprintln(stdout, string(data))
+			_, _ = fmt.Fprintln(stdout, string(data))
 			return 0
 		}
-		fmt.Fprintf(stdout, "Cascade order for %s (%d downstream repo(s))\n", res.Target, res.TotalDownstream)
+		_, _ = fmt.Fprintf(stdout, "Cascade order for %s (%d downstream repo(s))\n", res.Target, res.TotalDownstream)
 		for _, w := range res.Waves {
-			fmt.Fprintf(stdout, "  Wave %d: %s\n", w.Wave, strings.Join(w.Repos, ", "))
+			_, _ = fmt.Fprintf(stdout, "  Wave %d: %s\n", w.Wave, strings.Join(w.Repos, ", "))
 		}
 		if len(res.Cycles) > 0 {
-			fmt.Fprintf(stdout, "Cycles detected (%d) — manual ordering required (never auto-merge):\n", len(res.Cycles))
+			_, _ = fmt.Fprintf(stdout, "Cycles detected (%d) — manual ordering required (never auto-merge):\n", len(res.Cycles))
 			for _, cyc := range res.Cycles {
-				fmt.Fprintf(stdout, "  - %s\n", strings.Join(cyc, " <-> "))
+				_, _ = fmt.Fprintf(stdout, "  - %s\n", strings.Join(cyc, " <-> "))
 			}
 		}
 		if len(res.BlockedByCycles) > 0 {
-			fmt.Fprintf(stdout, "Blocked by cycles (%d): %s\n", len(res.BlockedByCycles), strings.Join(res.BlockedByCycles, ", "))
+			_, _ = fmt.Fprintf(stdout, "Blocked by cycles (%d): %s\n", len(res.BlockedByCycles), strings.Join(res.BlockedByCycles, ", "))
 		}
 		if res.FilteredOutEdges > 0 {
-			fmt.Fprintf(stdout, "Filtered out %d non-default-scope edge(s).\n", res.FilteredOutEdges)
+			_, _ = fmt.Fprintf(stdout, "Filtered out %d non-default-scope edge(s).\n", res.FilteredOutEdges)
 		}
+		writeDependencyCensus(stdout, res.Census, res.CatalogIncomplete, res.IncompleteRepos)
 		return 0
 	default:
 		return 2
@@ -327,7 +486,7 @@ func readCatalogFile(path string) (*deps.Catalog, error) {
 	return deps.ReadJSON(f)
 }
 
-func loadOrScanDepsCatalog(ws, explicitCatalogPath string, stderr io.Writer) (*deps.Catalog, error) {
+func loadOrScanDepsCatalog(ctx context.Context, ws, explicitCatalogPath string, stderr io.Writer) (*deps.Catalog, error) {
 	if explicitCatalogPath != "" {
 		return readCatalogFile(explicitCatalogPath)
 	}
@@ -337,10 +496,34 @@ func loadOrScanDepsCatalog(ws, explicitCatalogPath string, stderr io.Writer) (*d
 	}
 	// Read-only fallback: scan workspace in-memory without writing any files.
 	return deps.ScanWorkspace(ws, deps.ScanOptions{
+		Census:            discoverDependencyCensus(ctx, stderr),
 		ArchivedRepos:     discoverArchivedRepos(filepath.Join(ws, "docs", "PORTFOLIO.md"), stderr),
 		RegistryMinEngine: loadRegistryMinEngineMap(discoverRegistryDir(ws)),
 		LogWriter:         stderr,
 	})
+}
+
+// The portfolio scope is the existing private workspace's organization.
+// No raw gh output is emitted if the credential or census is unavailable.
+func discoverDependencyCensus(ctx context.Context, stderr io.Writer) *scanner.OrgCensus {
+	org, _, _ := strings.Cut(visibility.DefaultTargetRepo, "/")
+	census, err := scanner.ListOrgRepos(ctx, org)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, "WARNING: authenticated organization census unavailable; local hints cannot establish current coverage.")
+		return nil
+	}
+	return &census
+}
+
+func writeDependencyCensus(w io.Writer, census deps.CensusSummary, catalogIncomplete bool, incomplete []string) {
+	if census.Status != "complete" || census.Expected == nil {
+		_, _ = fmt.Fprintln(w, "WARNING: organization census unknown; local hints or older catalogs are not proof of current coverage.")
+	} else {
+		_, _ = fmt.Fprintf(w, "Organization census snapshot: %d credential-visible repositories (not a live refresh).\n", *census.Expected)
+	}
+	if catalogIncomplete {
+		_, _ = fmt.Fprintf(w, "WARNING: catalog is incomplete (%d incomplete repo(s): %s). Missing dependencies may exist.\n", len(incomplete), strings.Join(incomplete, ", "))
+	}
 }
 
 func discoverArchivedRepos(portfolioPath string, stderr io.Writer) map[string]bool {
