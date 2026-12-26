@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	wfconfig "github.com/GoCodeAlone/workflow/config"
+	"golang.org/x/mod/semver"
 	"gopkg.in/yaml.v3"
 )
 
@@ -445,18 +446,61 @@ func ParseWfctlManifest(consumerRepo, relPath, sourceRef, sourceSHA string, data
 	return edges, issues, parsed
 }
 
-// ParseWfctlLockfile parses a .wfctl-lock.yaml lockfile using workflow/config's
-// canonical lockfile schema and preserves all per-platform SHA-256 digests.
+var legacyRepoRE = regexp.MustCompile(`^[A-Za-z0-9]+(-[A-Za-z0-9]+)*/[A-Za-z0-9_.-]+$`)
+var legacyPluginNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+var legacyDigestRE = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
+
+// A legacy repository identifies one checkout, never a module subpath.
+func legacyLockRepository(raw string) string {
+	// SanitizeRef removes URL suffixes, but leaves bare owner/repo strings alone.
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	// Check the literal checkout path before URL parsing can decode escapes
+	// or identity normalization can change the spelling of either segment.
+	checkout := strings.TrimPrefix(raw, "github.com/")
+	if _, remote, ok := strings.Cut(raw, "://"); ok {
+		_, checkout, _ = strings.Cut(remote, "/")
+	} else if remote, ok := strings.CutPrefix(raw, "git@github.com:"); ok {
+		checkout = remote
+	}
+	checkout = strings.TrimSuffix(checkout, ".git")
+	if raw != strings.TrimSpace(raw) || !legacyRepoRE.MatchString(checkout) || path.Clean(checkout) != checkout {
+		return ""
+	}
+	ref := SanitizeRef(raw)
+	if strings.HasPrefix(ref, "github.com/") {
+		ref = "https://" + ref
+	} else if !strings.Contains(ref, ":") {
+		ref = "https://github.com/" + ref
+	}
+	return GitHubCheckoutIdentity(ref)
+}
+
+// ParseWfctlLockfile uses workflow/config for reconciliation and platform
+// archives. Older wfctl CLI locks instead record a repository and binary SHA.
 func ParseWfctlLockfile(consumerRepo, relPath, sourceRef, sourceSHA string, data []byte) ([]Edge, []Issue, *ParsedWfctlLockfile) {
 	scope := ClassifyScope(relPath, ScopeRuntime)
 	var canonical wfconfig.WfctlLockfile
-	if err := yaml.Unmarshal(data, &canonical); err != nil {
+	// wfctl selects the canonical format only for a positive integer.
+	// Decode the discriminator separately: yaml.v3 accepts null and
+	// coerces floating-point numbers when decoding into an int.
+	var legacy struct {
+		Version yaml.Node                       `yaml:"version"`
+		Plugins map[string]map[string]yaml.Node `yaml:"plugins"`
+	}
+	err := yaml.Unmarshal(data, &canonical)
+	if err == nil {
+		err = yaml.Unmarshal(data, &legacy)
+	}
+	if err != nil || canonical.Version < 0 || (legacy.Version.Kind != 0 &&
+		(legacy.Version.Kind != yaml.ScalarNode || legacy.Version.ShortTag() != "!!int")) {
 		return nil, []Issue{{
 			Severity:     SeverityError,
 			Code:         "manifest_parse_error",
 			ConsumerRepo: consumerRepo,
 			ConsumerPath: relPath,
-			Message:      "invalid YAML syntax in .wfctl-lock.yaml",
+			Message:      "invalid YAML or version in .wfctl-lock.yaml",
 		}}, nil
 	}
 
@@ -477,9 +521,41 @@ func ParseWfctlLockfile(consumerRepo, relPath, sourceRef, sourceSHA string, data
 	for _, name := range names {
 		p := canonical.Plugins[name]
 		ver := strings.TrimSpace(p.Version)
-		src := SanitizeRef(strings.TrimSpace(p.Source))
+		var providerRepo, note string
+		fields := legacy.Plugins[name]
+		repository, explicit := fields["repository"]
+		hasSource := strings.TrimSpace(p.Source) != "" || len(p.Platforms) != 0
+		if explicit || (canonical.Version == 0 && !hasSource) {
+			// The repository field belongs only to legacy entries. Even null
+			// or empty canonical fields make this a mixed, ambiguous record.
+			_, sourcePresent := fields["source"]
+			_, platformsPresent := fields["platforms"]
+			if canonical.Version == 0 && !sourcePresent && !platformsPresent &&
+				repository.Kind == yaml.ScalarNode && repository.ShortTag() == "!!str" {
+				providerRepo = legacyLockRepository(repository.Value)
+			}
+			// x/mod accepts shortened v1 and v1.2. A release pin needs all three components.
+			if providerRepo == "" || !legacyPluginNameRE.MatchString(name) ||
+				strings.Count(ver, ".") < 2 || !semver.IsValid("v"+strings.TrimPrefix(ver, "v")) ||
+				(p.SHA256 != "" && !legacyDigestRE.MatchString(normalizeSHA256Digest(p.SHA256))) {
+				// Keep rejected input out of both views used by paired diagnostics.
+				delete(canonical.Plugins, name)
+				issues = append(issues, Issue{
+					Severity:     SeverityError,
+					Code:         "wfctl_lock_unresolved_plugin",
+					ConsumerRepo: consumerRepo,
+					ConsumerPath: relPath,
+					Message:      "missing, ambiguous or invalid legacy plugin pin",
+				})
+				continue
+			}
+			if p.SHA256 != "" {
+				note = "installed binary SHA-256"
+			}
+		} else {
+			providerRepo = inferPluginProviderRepo(name, SanitizeRef(p.Source))
+		}
 		parsed.Plugins[name] = ver
-		providerRepo := inferPluginProviderRepo(name, src)
 		provider := providerRepo
 		edgeScope := scope
 		if provider == "" {
@@ -534,6 +610,7 @@ func ParseWfctlLockfile(consumerRepo, relPath, sourceRef, sourceSHA string, data
 			Provenance: Provenance{
 				Parser: ".wfctl-lock.yaml",
 				Field:  fmt.Sprintf("plugins.%s", name),
+				Note:   note,
 			},
 		})
 	}
