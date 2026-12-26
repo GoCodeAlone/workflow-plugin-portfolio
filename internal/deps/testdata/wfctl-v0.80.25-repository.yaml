@@ -1,0 +1,5 @@
+plugins:
+    moonbeam:
+        repository: fixture-org/workflow-plugin-moonbeam
+        sha256: 7b25cb3c852a5c701ce6e6ec443a126cd6a7cfa159e6debf3dab0059b10f4b9e
+        version: v1.2.3
