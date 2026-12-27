@@ -48,4 +48,4 @@ changelog:
   sort: asc
 
 release:
-  draft: false
+  draft: true

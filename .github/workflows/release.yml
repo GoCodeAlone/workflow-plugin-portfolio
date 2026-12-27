@@ -5,6 +5,12 @@ on:
     tags:
       - 'v*'
 
+# Serialize workflow-owned publication for the exact ref. This does not lock
+# out separately authorized external release writers.
+concurrency:
+  group: portfolio-release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -18,6 +24,8 @@ jobs:
   release:
     name: Build and Release
     runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.publish-custody.outputs.release_id }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -70,6 +78,207 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: wfctl plugin validate-contract --for-publish --tag "$RELEASE_TAG" --release-dir . .
 
+      - name: Verify exact packaged archive custody
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          jq -e --arg version "${GITHUB_REF_NAME#v}" '.name == "portfolio" and .version == $version' plugin.json >/dev/null
+          [[ -f plugin.json && ! -L plugin.json ]]
+          id=workflow-plugin-portfolio
+          rows=$(jq -er --arg id "$id" '
+            if type != "array" then error("expected artifact inventory array") else . end |
+            [.[] | select(.type == "Binary")] as $bins |
+            if ($bins | length) == 4 and
+              ([$bins[] | [.goos, .goarch] | join("/")] | sort) ==
+                ["darwin/amd64", "darwin/arm64", "linux/amd64", "linux/arm64"] and
+              ([$bins[].path] | unique | length) == 4 and
+              all($bins[]; .extra.ID == $id and .name == "portfolio" and
+                (.path | type == "string" and test("^dist/[A-Za-z0-9._/-]+$") and
+                  (split("/") | all(.[]; . != "" and . != "." and . != ".."))) and
+                (.path | split("/") | last) == .name)
+            then $bins[] | [.path, .goos, .goarch] | @tsv
+            else error("expected exactly four matching release binaries") end
+          ' dist/artifacts.json)
+          mapfile -t binaries <<< "$rows"
+          test "${#binaries[@]}" -eq 4
+          manifest_hash=$(sha256sum plugin.json)
+          manifest_hash=${manifest_hash%% *}
+          for row in "${binaries[@]}"; do
+            IFS=$'\t' read -r binary os arch <<< "$row"
+            archive="dist/$id-$os-$arch.tar.gz"
+            [[ -f "$binary" && -s "$binary" && ! -L "$binary" ]]
+            test "$(realpath -- "$binary")" = "$(pwd -P)/$binary"
+            [[ -f "$archive" && -s "$archive" && ! -L "$archive" ]]
+            test "$(realpath -- "$archive")" = "$(pwd -P)/$archive"
+            # Read only, never extract into the filesystem. Require exactly
+            # two flat, regular members, with effective names and bytes
+            # identical to the qualified binary and stamped manifest.
+            names=$(tar --gzip --list --quoting-style=escape --file "$archive")
+            mapfile -t members <<< "$names"
+            test "${#members[@]}" -eq 2
+            test "$(printf '%s\n' "${members[@]}" | sort)" = $'plugin.json\nportfolio'
+            metadata=$(tar --gzip --list --verbose --quoting-style=escape --file "$archive")
+            mapfile -t records <<< "$metadata"
+            test "${#records[@]}" -eq 2
+            for record in "${records[@]}"; do [[ "$record" == -* ]] || exit 1; done
+            binary_hash=$(sha256sum "$binary")
+            binary_hash=${binary_hash%% *}
+            archived_binary=$(tar --gzip --extract --to-stdout --file "$archive" -- portfolio | sha256sum)
+            archived_manifest=$(tar --gzip --extract --to-stdout --file "$archive" -- plugin.json | sha256sum)
+            test "${archived_binary%% *}" = "$binary_hash"
+            test "${archived_manifest%% *}" = "$manifest_hash"
+          done
+          echo 'Verified four exact flat archive payloads against qualified binary and manifest bytes'
+      - name: Capture exact generated release asset custody
+        id: asset-custody
+        shell: bash
+        run: |
+          set -euo pipefail
+          names=(checksums.txt)
+          for os in darwin linux; do
+            for arch in amd64 arm64; do
+              names+=("workflow-plugin-portfolio-${os}-${arch}.tar.gz")
+            done
+          done
+          # Exact GoReleaser output bytes, not merely valid-looking API hashes.
+          custody=$(
+            for name in "${names[@]}"; do
+              path="dist/$name"
+              if [[ ! -f "$path" || -L "$path" || ! -r "$path" || ! -s "$path" ]]; then
+                echo 'Missing or invalid generated release asset' >&2
+                exit 1
+              fi
+              size=$(wc -c < "$path") || exit 1
+              hash=$(sha256sum "$path") || exit 1
+              hash=${hash%% *}
+              [[ "$size" =~ ^[0-9]+$ && "$size" -gt 0 && "$hash" =~ ^[0-9a-f]{64}$ ]] || exit 1
+              if [[ "$name" != checksums.txt ]]; then
+                grep -Fxq "$hash  $name" dist/checksums.txt || exit 1
+              fi
+              jq -cn --arg name "$name" --arg digest "sha256:$hash" --argjson size "$size" '{name:$name,size:$size,digest:$digest}' || exit 1
+            done | jq -cs 'sort_by(.name)'
+          )
+          # Count records, not just newline bytes; reject an extra final line
+          # even if it has no terminating newline. Each of the four exact
+          # archive name/hash records was independently checked above.
+          mapfile -t checksum_records < dist/checksums.txt
+          test "${#checksum_records[@]}" = 4
+          test "$(wc -l < dist/checksums.txt)" = 4
+          test "$(jq length <<< "$custody")" = 5
+          printf 'assets=%s\n' "$custody" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub release
+        id: publish-custody
+        if: ${{ success() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          EXPECTED_ASSET_CUSTODY: ${{ steps.asset-custody.outputs.assets }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != GoCodeAlone/workflow-plugin-portfolio || ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || ! "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ || -z "${EXPECTED_ASSET_CUSTODY:-}" ]]; then
+            echo 'Invalid release source or missing generated asset receipt' >&2
+            exit 1
+          fi
+          verify_source() {
+            local ref object kind sha metadata i commit
+            ref="$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" 2>/dev/null)" || return 1
+            object="$(jq -ers --arg ref "refs/tags/$GITHUB_REF_NAME" '
+              if length == 1 and (.[0] | .ref == $ref and
+                (.object.type == "commit" or .object.type == "tag") and
+                (.object.sha | type == "string" and test("^[0-9a-f]{40}$")))
+              then .[0].object | [.type,.sha] | @tsv else error("invalid exact tag ref") end
+            ' <<< "$ref")" || return 1
+            IFS=$'\t' read -r kind sha <<< "$object" || return 1
+            # Permit a bounded annotated tag chain only through exact tag
+            # object SHAs. Cycles or an excessive chain fail closed.
+            for ((i=0; i<4; i++)); do
+              [[ "$kind" == tag ]] || break
+              metadata="$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/tags/$sha" 2>/dev/null)" || return 1
+              object="$(jq -ers --arg sha "$sha" '
+                if length == 1 and (.[0] | .sha == $sha and
+                  (.object.type == "commit" or .object.type == "tag") and
+                  (.object.sha | type == "string" and test("^[0-9a-f]{40}$")))
+                then .[0].object | [.type,.sha] | @tsv else error("invalid tag object") end
+              ' <<< "$metadata")" || return 1
+              IFS=$'\t' read -r kind sha <<< "$object" || return 1
+            done
+            [[ "$kind" == commit && "$sha" == "$GITHUB_SHA" ]] || return 1
+            commit="$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits/$sha" 2>/dev/null)" &&
+              jq -es --arg sha "$GITHUB_SHA" 'length == 1 and (.[0] | .sha == $sha and .commit.verification.verified == true)' <<< "$commit" >/dev/null 2>&1
+          }
+          verify_release() {
+            local phase="$1" metadata="$2" id="$3"
+            jq -es --arg phase "$phase" --arg id "$id" --arg tag "$GITHUB_REF_NAME" --argjson expected "$EXPECTED_ASSET_CUSTODY" '
+              length == 1 and (.[0] |
+              ($expected | type == "array" and length == 5) and
+              ($expected | map(.name) | sort) == (["checksums.txt"] + [ ("darwin", "linux") as $os | ("amd64", "arm64") as $arch | "workflow-plugin-portfolio-\($os)-\($arch).tar.gz" ] | sort) and
+              ($expected | all(.[]; (.size | type == "number" and . > 0 and . == floor) and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")))) and
+              (.id | type == "number" and . > 0 and . == floor and . <= 9007199254740991) and
+              .tag_name == $tag and .prerelease == false and
+              (if $phase == "draft" then
+                 .draft == true and (if $id == "" then true else .id == ($id | tonumber) end)
+               else
+                 .draft == false and .immutable == true and (.id == ($id | tonumber)) and
+                 (.published_at | type == "string" and length > 0) end) and
+              (.assets | type == "array" and length == 5 and all(.[]; .state == "uploaded")) and
+              (.assets | map({name,size,digest}) | sort_by(.name)) == $expected)
+            ' <<< "$metadata" >/dev/null 2>&1
+          }
+          verify_policy() {
+            local policy
+            policy="$(gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" 2>/dev/null)" &&
+              jq -es 'length == 1 and .[0].enabled == true' <<< "$policy" >/dev/null 2>&1
+          }
+          # The existing release token must verify the actual repository policy.
+          # An unavailable admin-read result is a HOLD, never a publish fallback.
+          if ! verify_policy; then
+            echo 'Release immutability disabled or unverifiable; publication refused' >&2
+            exit 1
+          fi
+          if ! verify_source; then
+            echo 'Release tag does not resolve to the exact signed source; publication refused' >&2
+            exit 1
+          fi
+          # Authenticated release listing includes drafts; the by-tag read
+          # may expose only published releases. Require one exact draft ID.
+          if ! drafts="$(gh api --method GET --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>/dev/null)" ||
+             ! draft="$(jq -ces --arg tag "$GITHUB_REF_NAME" '
+               if length == 1 and (.[0] | type == "array" and all(.[]; type == "array") and all(.[][]; type == "object" and (.tag_name | type == "string"))) then
+                 [.[0][][] | select(.tag_name == $tag)] | if length == 1 then .[0] else error("release identity ambiguous") end
+               else error("invalid release listing") end
+             ' <<< "$drafts" 2>/dev/null)" || ! verify_release draft "$draft" ''; then
+            echo 'Draft release or asset custody differs from qualified output; publication refused' >&2
+            exit 1
+          fi
+          draft_id=$(jq -er '.id | tostring' <<< "$draft")
+          [[ "$draft_id" =~ ^[1-9][0-9]*$ ]]
+          # Edit only the verified draft identity, with the existing release
+          # authority. Publication requires exclusive authorized draft writer
+          # custody for this tag: do not run while another authorized writer
+          # may edit the draft. Workflow concurrency only serializes this
+          # workflow's same-ref runs. GitHub has no atomic asset CAS; the
+          # exact last direct-ID read and immutable readback are mandatory.
+          if ! verify_policy || ! verify_source; then
+            echo 'Immutable policy or exact signed tag changed after draft verification; publication refused' >&2
+            exit 1
+          fi
+          if ! current_draft="$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$draft_id" 2>/dev/null)" ||
+             ! verify_release draft "$current_draft" "$draft_id"; then
+            echo 'Exact draft ID or asset custody changed before publication; publication refused' >&2
+            exit 1
+          fi
+          if ! gh api --method PATCH -F draft=false "repos/$GITHUB_REPOSITORY/releases/$draft_id" >/dev/null 2>&1; then
+            echo 'Exact draft publication failed; release qualification refused' >&2
+            exit 1
+          fi
+          if ! verify_source || ! published="$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" 2>/dev/null)" || ! verify_release published "$published" "$draft_id"; then
+            echo 'Published release is not immutable or asset custody differs from qualified output; release qualification refused' >&2
+            exit 1
+          fi
+          printf 'release_id=%s\n' "$draft_id" >> "$GITHUB_OUTPUT"
+          printf 'Verified immutable release %s (ID %s) and exact five generated assets\n' "$GITHUB_REF_NAME" "$draft_id"
+
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release]
@@ -79,17 +288,16 @@ jobs:
         if: ${{ success() }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.release.outputs.release_id }}
         run: |
           set -euo pipefail
-          if ! draft="$(gh release view "${{ github.ref_name }}" --repo "${{ github.repository }}" --json isDraft --jq .isDraft)"; then
-            echo "::error::Unable to verify release ${{ github.ref_name }}."
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          if ! release="$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" 2>/dev/null)" ||
+             ! jq -es --arg tag "$GITHUB_REF_NAME" --arg id "$RELEASE_ID" 'length == 1 and (.[0] | .tag_name == $tag and (.id | tostring) == $id and .draft == false and .immutable == true and .prerelease == false)' <<< "$release" >/dev/null 2>&1; then
+            echo 'Unable to verify exact immutable published release; registry notification refused' >&2
             exit 1
           fi
-          if [ "$draft" != "false" ]; then
-            echo "::error::Release ${{ github.ref_name }} is not published. GoReleaser must publish directly; immutable GitHub releases cannot be flipped after upload."
-            exit 1
-          fi
-          echo "Release ${{ github.ref_name }} is published."
+          echo 'Verified exact immutable published release before registry notification.'
 
   notify-workflow-registry:
     name: Notify workflow-registry
