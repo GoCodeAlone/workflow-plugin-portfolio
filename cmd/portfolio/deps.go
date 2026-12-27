@@ -69,6 +69,10 @@ func runDepsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	subArgs := args[1:]
 	for _, a := range subArgs {
 		if isHelp(a) {
+			// Help must not turn a malformed bounded request into success.
+			if sub == "scan" && hasBoundedScanOption(subArgs) {
+				return refuseBoundedScan(subArgs, stderr)
+			}
 			_, _ = fmt.Fprint(stdout, depsUsage)
 			return 0
 		}
@@ -87,7 +91,22 @@ func runDepsCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 }
 
+func hasBoundedScanOption(args []string) bool {
+	// Check before consuming option values. A missing --out-md value, for
+	// example, must not swallow --targets and start an ordinary census.
+	for _, arg := range args {
+		key, _, _ := strings.Cut(arg, "=")
+		if key == "--targets" || key == "--out-receipt" {
+			return true
+		}
+	}
+	return false
+}
+
 func runDepsScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if hasBoundedScanOption(args) {
+		return refuseBoundedScan(args, stderr)
+	}
 	var outJSON, outMD string
 	var positionals []string
 	for i := 0; i < len(args); i++ {
