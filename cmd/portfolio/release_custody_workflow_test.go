@@ -131,7 +131,7 @@ func custodyFixture(t *testing.T) string {
 	// Never resolve or link gh: the only permitted gh is each fixture's
 	// explicitly created synthetic stub. Missing/nonexecuting stubs cannot
 	// fall back to an authenticated machine's ambient PATH.
-	for _, name := range []string{"bash", "jq", "sha256sum", "wc", "grep", "tar", "sort", "realpath"} {
+	for _, name := range []string{"bash", "jq", "sha256sum", "wc", "grep", "tar", "gzip", "sort", "realpath"} {
 		found, err := exec.LookPath(name)
 		if err != nil {
 			t.Fatalf("required fixture tool %s: %v", name, err)
