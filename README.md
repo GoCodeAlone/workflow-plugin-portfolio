@@ -23,6 +23,16 @@ See [docs/REVERSE-DEPS-DESIGN.md](docs/REVERSE-DEPS-DESIGN.md) for the
 reverse-dependency catalog schema, privacy/visibility invariants, cycle
 handling, and staged rollout plan.
 
+Bounded scans are unavailable. On `deps scan`, either `--targets` or
+`--out-receipt` selects a refusal-only preflight. It expects a workspace,
+all four explicit paths (selector, receipt, JSON and Markdown), and a local
+regular JSON selector of at most 64 KiB with three distinct pinned targets.
+Only Linux and macOS inspect the selector. Other platforms reject it unopened.
+It returns exit 2 for invalid input or exit 3 for a policy refusal.
+Even a well-formed private request with `guard: approved` returns
+`code=read_authority_required`. The preflight never discovers repositories,
+contacts GitHub or writes a receipt or catalog.
+
 The plugin binary is invoked by wfctl as `portfolio --wfctl-cli portfolio <subcommand>`;
 end users call it through `wfctl portfolio ...`.
 
