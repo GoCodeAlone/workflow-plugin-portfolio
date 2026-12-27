@@ -39,3 +39,55 @@ jobs:
           skip-update: true
       - name: Validate plugin contract
         run: wfctl plugin validate-contract .
+
+  selector-qualification:
+    name: Selector qualification (${{ matrix.goos }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+          - runner: macos-latest
+            goos: darwin
+          - runner: windows-latest
+            goos: windows
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Require native pinned toolchain
+        shell: bash
+        env:
+          EXPECTED_GOOS: ${{ matrix.goos }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOOS)" = "$EXPECTED_GOOS"
+          test "$(go env GOHOSTOS)" = "$EXPECTED_GOOS"
+          test "$(go env GOVERSION)" = go1.26.4
+      - name: Verify named-event checker
+        shell: bash
+        run: go test -mod=readonly -count=1 scripts/verify-selector-ci.go scripts/verify-selector-ci_test.go
+      - name: Run native refusal, watchdog and legacy controls
+        if: matrix.goos != 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -race -count=1 -timeout=5m -json -run '^(TestDepsScanBoundedRefusal|TestSelectorPostLstatOpen)$' ./cmd/portfolio | tee "$RUNNER_TEMP/selector-events.jsonl"
+          go run -mod=readonly scripts/verify-selector-ci.go "$(go env GOOS)" "$RUNNER_TEMP/selector-events.jsonl"
+      - name: Run unsupported-platform refusal and build native CLI
+        if: matrix.goos == 'windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -mod=readonly -count=1 -timeout=5m -json -run '^TestSelectorOpenUnsupported$' ./cmd/portfolio | tee "$RUNNER_TEMP/selector-events.jsonl"
+          go run -mod=readonly scripts/verify-selector-ci.go windows "$RUNNER_TEMP/selector-events.jsonl"
+          go build -mod=readonly -o "$RUNNER_TEMP/portfolio-selector.exe" ./cmd/portfolio
