@@ -86,14 +86,14 @@ func TestGHFactsDetailedPartialIssueFailureKeepsRelease(t *testing.T) {
 	withFakeGH(t, `#!/bin/sh
 cmd="$*"
 case "$cmd" in
-  "pr list --repo GoCodeAlone/workflow --state open --json number")
+  "pr list --repo github.com/GoCodeAlone/workflow --state open --json number")
     printf '[{"number":1},{"number":2}]'
     ;;
-  "issue list --repo GoCodeAlone/workflow --state open --json number")
+  "issue list --repo github.com/GoCodeAlone/workflow --state open --json number")
     echo "issues disabled" >&2
     exit 1
     ;;
-  "release view --repo GoCodeAlone/workflow --json tagName,isPrerelease")
+  "release view --repo github.com/GoCodeAlone/workflow --json tagName,isPrerelease")
     printf '{"tagName":"v0.84.6","isPrerelease":false}'
     ;;
   *)
@@ -123,16 +123,16 @@ func TestGHFactsDetailedUsesLatestStableReleaseView(t *testing.T) {
 	withFakeGH(t, `#!/bin/sh
 cmd="$*"
 case "$cmd" in
-  "pr list --repo GoCodeAlone/workflow --state open --json number")
+  "pr list --repo github.com/GoCodeAlone/workflow --state open --json number")
     printf '[]'
     ;;
-  "issue list --repo GoCodeAlone/workflow --state open --json number")
+  "issue list --repo github.com/GoCodeAlone/workflow --state open --json number")
     printf '[]'
     ;;
-  "release view --repo GoCodeAlone/workflow --json tagName,isPrerelease")
+  "release view --repo github.com/GoCodeAlone/workflow --json tagName,isPrerelease")
     printf '{"tagName":"v0.84.6","isPrerelease":false}'
     ;;
-  "release list --repo GoCodeAlone/workflow --limit 1")
+  "release list --repo github.com/GoCodeAlone/workflow --limit 1")
     printf 'Snapshot\tLatest\t2026-07-04T00:00:00Z\n'
     ;;
   *)
@@ -156,17 +156,17 @@ func TestGHFactsDetailedFallsBackToStableReleaseList(t *testing.T) {
 	withFakeGH(t, `#!/bin/sh
 cmd="$*"
 case "$cmd" in
-  "pr list --repo GoCodeAlone/workflow --state open --json number")
+  "pr list --repo github.com/GoCodeAlone/workflow --state open --json number")
     printf '[]'
     ;;
-  "issue list --repo GoCodeAlone/workflow --state open --json number")
+  "issue list --repo github.com/GoCodeAlone/workflow --state open --json number")
     printf '[]'
     ;;
-  "release view --repo GoCodeAlone/workflow --json tagName,isPrerelease")
+  "release view --repo github.com/GoCodeAlone/workflow --json tagName,isPrerelease")
     echo "unknown flag: --json" >&2
     exit 1
     ;;
-  "release list --repo GoCodeAlone/workflow --exclude-drafts --exclude-pre-releases --limit 1")
+  "release list --repo github.com/GoCodeAlone/workflow --exclude-drafts --exclude-pre-releases --limit 1")
     printf 'v0.84.6\tLatest\t2026-07-04T00:00:00Z\n'
     ;;
   *)

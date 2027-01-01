@@ -1,12 +1,11 @@
 package deps
 
 import (
-	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 
+	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/catalog"
 	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/scanner"
 )
 
@@ -30,31 +29,12 @@ type censusTarget struct {
 // GitHubCheckoutIdentity accepts actual github.com remotes, not arbitrary
 // provider-like strings or a matching directory name. Never emit the URL.
 func GitHubCheckoutIdentity(remote string) string {
-	remote = strings.TrimSpace(remote)
-	if strings.HasPrefix(remote, "git@github.com:") {
-		remote = "ssh://git@github.com/" + strings.TrimPrefix(remote, "git@github.com:")
-	}
-	u, err := url.Parse(remote)
-	if err != nil || u.Hostname() == "" || !strings.EqualFold(u.Hostname(), "github.com") || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" {
-		return ""
-	}
-	switch u.Scheme {
-	case "https", "http", "ssh":
-	default:
-		return ""
-	}
-	raw := strings.TrimPrefix(u.Path, "/")
-	owner, name, ok := strings.Cut(raw, "/")
-	name = strings.TrimSuffix(name, ".git")
-	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
-		return ""
-	}
-	return canonicalOrgCasing(owner + "/" + name)
+	return canonicalOrgCasing(catalog.GitHubRemoteIdentity(remote))
 }
 
 func localGit(repoPath string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", append([]string{"-C", repoPath}, args...)...)
-	cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0")
+	cmd := scanner.CheckoutGitCommand(repoPath, args...)
+	cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0")
 	return cmd
 }
 
@@ -80,9 +60,9 @@ func reconcileCensus(repos []scanner.Repo, census *scanner.OrgCensus, cat *Catal
 	cat.Census = CensusSummary{Organization: census.Organization, Status: "complete", Scope: "authenticated_credential_visible", Expected: &expected}
 	local := map[string][]scanner.Repo{}
 	for _, r := range repos {
-		key := GitHubCheckoutIdentity(r.Remote)
+		key := canonicalOrgCasing(r.GitHubName())
 		if key == "" {
-			key = filepath.Base(r.Path)
+			key = catalog.LocalCheckoutName(r.Path)
 		}
 		local[key] = append(local[key], r)
 	}

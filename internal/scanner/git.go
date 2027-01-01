@@ -18,25 +18,23 @@ import (
 // returned if path is not a usable git repository (e.g. no HEAD).
 func GitFacts(path string) (lastCommitISO string, uncommitted bool, err error) {
 	// lastCommitISO via %cI (committer date, strict ISO 8601). We capture
-	// combined output so the human-readable git error ("not a git
-	// repository", "unknown revision 'head'") is available for classification
-	// — exec.ExitError.Error() only carries "exit status N".
-	cmd := exec.Command("git", "-C", path, "log", "-1", "--format=%cI")
+	// combined output only for local classification; never include its raw
+	// contents in returned errors or reports.
+	cmd := CheckoutGitCommand(path, "log", "-1", "--format=%cI")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// `git log -1` exits 128 on: not a repo, no commits yet, bad HEAD.
 		// All three are "path is not a usable repository" from the catalog's
 		// perspective — classify and re-wrap with the captured message.
 		if isNotARepoOrNoCommits(err, out) {
-			return "", false, fmt.Errorf("git facts %q: not a git repository or no commits (%s)",
-				path, strings.TrimSpace(strings.ToLower(string(out))))
+			return "", false, fmt.Errorf("git facts %q: not a git repository or no commits", path)
 		}
-		return "", false, fmt.Errorf("git log %q: %w (%s)", path, err, strings.TrimSpace(string(out)))
+		return "", false, fmt.Errorf("git log %q: %w", path, err)
 	}
 	lastCommitISO = strings.TrimSpace(string(out))
 
 	// status --porcelain: empty output means clean.
-	st, err := exec.Command("git", "-C", path, "status", "--porcelain").Output()
+	st, err := CheckoutGitCommand(path, "status", "--porcelain").Output()
 	if err != nil {
 		// log succeeded but status failed — unexpected; surface it.
 		return lastCommitISO, false, fmt.Errorf("git status %q: %w", path, err)

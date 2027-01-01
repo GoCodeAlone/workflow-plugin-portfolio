@@ -19,11 +19,6 @@ import (
 // treat this as fail-closed: abort the write.
 var ErrNotPrivate = errors.New("target repo is not confirmed PRIVATE")
 
-// DefaultTargetRepo is the canonical workspace repo asserted by the portfolio
-// scanner when no explicit target is supplied. Parameterized in
-// AssertTargetPrivate for testability.
-const DefaultTargetRepo = "GoCodeAlone/workspace"
-
 var repoTargetPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
 
 // AssertTargetPrivate verifies (V7) that the target repo is PRIVATE via
@@ -34,11 +29,8 @@ var repoTargetPattern = regexp.MustCompile(`^[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+$`)
 // returns a non-nil error wrapping ErrNotPrivate (fail closed: never
 // proceed to write).
 //
-// The repo target is a parameter so tests can point at a known-PUBLIC repo
-// (GoCodeAlone/workflow) to exercise the negative path. Callers MUST supply
-// a concrete target; an empty string is rejected (fail closed) rather than
-// silently substituting the default — the caller is responsible for passing
-// DefaultTargetRepo when it wants the canonical workspace assertion.
+// Callers MUST supply the concrete repository derived from their verified
+// destination checkout; an empty string is rejected (fail closed).
 func AssertTargetPrivate(ctx context.Context, repo string) error {
 	target := strings.TrimSpace(repo)
 	if !repoTargetPattern.MatchString(target) {

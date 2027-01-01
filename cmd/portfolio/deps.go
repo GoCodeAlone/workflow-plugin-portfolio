@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -141,10 +140,9 @@ func runDepsScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer
 	}
 	ws := positionals[0]
 	opts := depsScanOptions{
-		workspaceRoot:    ws,
-		outJSON:          outJSON,
-		outMD:            outMD,
-		visibilityTarget: visibility.DefaultTargetRepo,
+		workspaceRoot: ws,
+		outJSON:       outJSON,
+		outMD:         outMD,
 	}
 	return runDepsScan(ctx, opts, stdout, stderr)
 }
@@ -212,23 +210,8 @@ func validatePrivateOutputPath(owner gitOwner, rawTarget string) (string, error)
 	return cleanTarget, nil
 }
 
-// gitOwnerCommand avoids process-level Git discovery overrides. The nearest
-// checkout, not an inherited GIT_DIR or GIT_WORK_TREE, owns the output path.
-func gitOwnerCommand(dir string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		switch key {
-		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT":
-			continue
-		}
-		cmd.Env = append(cmd.Env, entry)
-	}
-	return cmd
-}
-
 func resolveOwningGitRepo(dir string) (gitOwner, error) {
-	topOut, err := gitOwnerCommand(dir, "rev-parse", "--show-toplevel").Output()
+	topOut, err := scanner.CheckoutGitCommand(dir, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return gitOwner{}, fmt.Errorf("destination is not a Git checkout")
 	}
@@ -240,27 +223,22 @@ func resolveOwningGitRepo(dir string) (gitOwner, error) {
 	if err != nil || !info.IsDir() {
 		return gitOwner{}, fmt.Errorf("destination checkout root inaccessible")
 	}
-	// Git expands insteadOf/pushInsteadOf and explicit pushurl here. Every
-	// effective origin destination must be the same canonical repository;
-	// checking only the first fetch URL would authorize a public push mirror.
-	var repo string
-	for _, args := range [][]string{
-		{"remote", "get-url", "--all", "origin"},
-		{"remote", "get-url", "--push", "--all", "origin"},
-	} {
-		remOut, err := gitOwnerCommand(top, args...).Output()
-		if err != nil {
-			return gitOwner{}, fmt.Errorf("destination Git checkout has no verifiable origin remote")
-		}
-		for _, remote := range strings.Split(strings.TrimSuffix(string(remOut), "\n"), "\n") {
-			identity := deps.GitHubCheckoutIdentity(remote)
-			if identity == "" || (repo != "" && !strings.EqualFold(repo, identity)) {
-				return gitOwner{}, fmt.Errorf("destination fetch/push URLs must identify the same canonical GitHub origin")
-			}
-			repo = identity
-		}
+	repo, err := scanner.ResolveGitHubOrigin(top)
+	if err != nil {
+		return gitOwner{}, err
 	}
-	return gitOwner{root: top, repo: repo, info: info}, nil
+	return gitOwner{root: top, repo: deps.GitHubCheckoutIdentity("https://github.com/" + repo), info: info}, nil
+}
+
+// resolveWorkspaceOwner permits derivation only from the exact physical checkout.
+func resolveWorkspaceOwner(ws, expected string) (gitOwner, error) {
+	owner, err := resolveOwningGitRepo(ws)
+	info, statErr := os.Stat(ws)
+	if err != nil || statErr != nil || !os.SameFile(owner.info, info) ||
+		(expected != "" && !strings.EqualFold(owner.repo, strings.TrimSpace(expected))) {
+		return gitOwner{}, fmt.Errorf("destination must be the exact verified workspace Git checkout")
+	}
+	return owner, nil
 }
 
 func runDepsScan(ctx context.Context, opts depsScanOptions, stdout, stderr io.Writer) int {
@@ -277,10 +255,8 @@ func runDepsScan(ctx context.Context, opts depsScanOptions, stdout, stderr io.Wr
 	// Even when the caller already performed the remote visibility assertion,
 	// prove the supplied root is the canonical checkout and both outputs belong
 	// to this exact physical root. skipVisibility is not a path/identity bypass.
-	targetRepo := strings.TrimSpace(opts.visibilityTarget)
-	owner, err := resolveOwningGitRepo(ws)
-	workspaceInfo, statErr := os.Stat(ws)
-	if targetRepo == "" || err != nil || statErr != nil || !os.SameFile(owner.info, workspaceInfo) || !strings.EqualFold(owner.repo, targetRepo) {
+	owner, err := resolveWorkspaceOwner(ws, opts.visibilityTarget)
+	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "error: destination must be the exact verified workspace Git checkout (V7 fail-closed, aborting write)")
 		return 3
 	}
@@ -317,7 +293,7 @@ func runDepsScan(ctx context.Context, opts depsScanOptions, stdout, stderr io.Wr
 	}
 
 	cat, err := deps.ScanWorkspace(ws, deps.ScanOptions{
-		Census:            discoverDependencyCensus(ctx, stderr),
+		Census:            discoverDependencyCensus(ctx, owner.repo, stderr),
 		Repos:             opts.repos,
 		ArchivedRepos:     archived,
 		RegistryMinEngine: regMinEng,
@@ -514,18 +490,23 @@ func loadOrScanDepsCatalog(ctx context.Context, ws, explicitCatalogPath string, 
 		return readCatalogFile(defaultPath)
 	}
 	// Read-only fallback: scan workspace in-memory without writing any files.
+	// Unknown checkout identity means local-only coverage, never a default org.
+	owner, _ := resolveWorkspaceOwner(ws, "")
 	return deps.ScanWorkspace(ws, deps.ScanOptions{
-		Census:            discoverDependencyCensus(ctx, stderr),
+		Census:            discoverDependencyCensus(ctx, owner.repo, stderr),
 		ArchivedRepos:     discoverArchivedRepos(filepath.Join(ws, "docs", "PORTFOLIO.md"), stderr),
 		RegistryMinEngine: loadRegistryMinEngineMap(discoverRegistryDir(ws)),
 		LogWriter:         stderr,
 	})
 }
 
-// The portfolio scope is the existing private workspace's organization.
+// The portfolio scope is derived from the verified checkout's organization.
 // No raw gh output is emitted if the credential or census is unavailable.
-func discoverDependencyCensus(ctx context.Context, stderr io.Writer) *scanner.OrgCensus {
-	org, _, _ := strings.Cut(visibility.DefaultTargetRepo, "/")
+func discoverDependencyCensus(ctx context.Context, repo string, stderr io.Writer) *scanner.OrgCensus {
+	org, _, ok := strings.Cut(repo, "/")
+	if !ok || org == "" {
+		return nil
+	}
 	census, err := scanner.ListOrgRepos(ctx, org)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, "WARNING: authenticated organization census unavailable; local hints cannot establish current coverage.")

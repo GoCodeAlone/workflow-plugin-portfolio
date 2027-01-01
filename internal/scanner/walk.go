@@ -17,10 +17,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/catalog"
 )
 
 // Repo is one discovered git repository under the walk root.
@@ -37,6 +38,20 @@ type Repo struct {
 	// unintended, so callers should treat empty origin as a distinct repo
 	// by also keying on path).
 	Remote string
+
+	// OriginUnverified marks an observed checkout whose effective fetch and
+	// push destinations could not establish the same GitHub identity.
+	OriginUnverified bool
+}
+
+// GitHubName returns only the supported, verified provider identity.
+// Repos explicitly supplied by trusted internal callers still require
+// strict remote syntax; a conflicting observed checkout is never promoted.
+func (r Repo) GitHubName() string {
+	if r.OriginUnverified {
+		return ""
+	}
+	return catalog.GitHubRemoteIdentity(r.Remote)
 }
 
 // reservedTopLevelNames are immediate-child dir names anchored at the walk
@@ -126,7 +141,9 @@ func WalkRepos(root string, logw io.Writer) ([]Repo, error) {
 		}
 
 		remote, _ := gitRemoteURL(realTop) // empty ok; origin may be unset
-		candidates = append(candidates, Repo{Path: realTop, Remote: remote})
+		identity, verifyErr := ResolveGitHubOrigin(realTop)
+		unverified := verifyErr != nil || !strings.EqualFold(identity, catalog.GitHubRemoteIdentity(remote))
+		candidates = append(candidates, Repo{Path: realTop, Remote: remote, OriginUnverified: unverified})
 	}
 
 	rawCount := len(candidates)
@@ -153,7 +170,7 @@ func dedupeByRemote(repos []Repo) []Repo {
 	byRemote := make(map[string]Repo, len(repos))
 	for _, r := range repos {
 		key := r.Remote
-		if key == "" {
+		if key == "" || (r.OriginUnverified && catalog.GitHubRemoteIdentity(key) != "") {
 			// Origin-less repo: keep it unconditionally (keyed on path).
 			byRemote["__noremote__"+r.Path] = r
 			continue
@@ -214,7 +231,7 @@ func isWorktreeDir(dir string) bool {
 // returns the resolved repo root. A non-zero exit means dir is not a usable
 // git repo (or git is unavailable).
 func gitRevParseTopLevel(dir string) (string, error) {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
+	out, err := CheckoutGitCommand(dir, "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return "", err
 	}
@@ -224,7 +241,7 @@ func gitRevParseTopLevel(dir string) (string, error) {
 // gitRemoteURL runs `git -C <dir> remote get-url origin`. Returns "" if
 // origin is unset (exit 128) — not an error, just no origin configured.
 func gitRemoteURL(dir string) (string, error) {
-	out, err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Output()
+	out, err := CheckoutGitCommand(dir, "remote", "get-url", "origin").Output()
 	if err != nil {
 		return "", err
 	}
