@@ -36,6 +36,9 @@ func WriteCatalog(w io.Writer, projects []Project, inv *inventory.Inventory) err
 		return sorted[i].Repo < sorted[j].Repo
 	})
 	for _, p := range sorted {
+		if !ValidCatalogRepoKey(p.Repo) {
+			return fmt.Errorf("invalid repository identity in catalog; refusing to rewrite")
+		}
 		writeProjectBlock(&b, p)
 	}
 
@@ -62,8 +65,8 @@ func writeProjectBlock(b *strings.Builder, p Project) {
 	if p.Scan.Uncommitted {
 		b.WriteString("- uncommitted-changes: true\n")
 	}
-	if p.Scan.Remote != "" {
-		fmt.Fprintf(b, "- remote: %s\n", escapeTableCell(p.Scan.Remote))
+	if name := GitHubRemoteIdentity(p.Scan.Remote); name != "" && strings.EqualFold(name, p.Repo) {
+		fmt.Fprintf(b, "- remote: https://github.com/%s\n", name)
 	}
 	if p.Release.LatestRelease != "" {
 		fmt.Fprintf(b, "- latest-release: %s\n", escapeTableCell(p.Release.LatestRelease))

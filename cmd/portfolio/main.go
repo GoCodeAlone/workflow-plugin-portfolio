@@ -19,6 +19,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/catalog"
+	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/deps"
 	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/followups"
 	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/projects"
 	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/scanner"
@@ -196,11 +198,10 @@ func runScanCmd(ctx context.Context, args []string, stdout, stderr io.Writer) in
 	}
 
 	opts := scanOptions{
-		workspaceRoot:    ws,
-		taxonomyPath:     taxonomyPath,
-		workflowVersion:  workflowVersion(),
-		visibilityTarget: visibility.DefaultTargetRepo,
-		includeDeps:      includeDeps,
+		workspaceRoot:   ws,
+		taxonomyPath:    taxonomyPath,
+		workflowVersion: workflowVersion(),
+		includeDeps:     includeDeps,
 	}
 	return runScan(ctx, opts, stdout, stderr)
 }
@@ -228,18 +229,38 @@ type scanOptions struct {
 //  5. ExtractFromRetros for FOLLOWUPS.md + per-repo FollowUpCount.
 //  6. Parse existing docs/PORTFOLIO.md -> Merge (V1) -> write.
 func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) int {
-	// V7: fail-closed pre-write visibility assert. Bypassed only by tests
-	// (skipVisibility) — production always asserts.
+	owner, err := resolveWorkspaceOwner(opts.workspaceRoot, opts.visibilityTarget)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: destination checkout identity (V7 aborting write): %v\n", err)
+		return 3
+	}
+	ws := owner.root
+	docsDir := filepath.Join(ws, "docs")
+	var outputNames = []string{"PORTFOLIO.md", "FOLLOWUPS.md", "PROJECTS.md"}
+	if opts.includeDeps {
+		outputNames = append(outputNames, "DEPENDENCIES.json", "DEPENDENCIES.md")
+	}
+	validateOutputs := func() error {
+		for _, name := range outputNames {
+			if _, err := validatePrivateOutputPath(owner, filepath.Join(docsDir, name)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := validateOutputs(); err != nil {
+		fmt.Fprintf(stderr, "error: output containment (V7 aborting write): %v\n", err)
+		return 3
+	}
+	// The test seam skips only the remote assertion, never local ownership.
 	if !opts.skipVisibility {
-		if err := visibility.AssertTargetPrivate(ctx, opts.visibilityTarget); err != nil {
+		if err := visibility.AssertTargetPrivate(ctx, owner.repo); err != nil {
 			fmt.Fprintf(stderr, "error: pre-write visibility assert failed (V7 fail-closed, aborting write): %v\n", err)
 			return 3
 		}
 	}
 
-	ws := opts.workspaceRoot
-	docsDir := filepath.Join(ws, "docs")
-	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+	if err := os.MkdirAll(docsDir, 0o750); err != nil {
 		fmt.Fprintf(stderr, "error: create docs dir %s: %v\n", docsDir, err)
 		return 4
 	}
@@ -259,12 +280,23 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 	// 3. Per-repo facts.
 	scanned := make([]catalog.Project, 0, len(repos))
 	for _, r := range repos {
-		repoName := deriveRepoName(r.Remote, r.Path)
+		if r.Path == owner.root {
+			continue // parent workspace is not a sibling portfolio project
+		}
+		githubName := r.GitHubName()
+		repoName, displayRemote := catalog.LocalCheckoutName(r.Path), ""
+		if githubName != "" {
+			repoName, displayRemote = githubName, "https://github.com/"+githubName
+		}
+		category := "local"
+		if githubName != "" {
+			category = deriveCategory(repoName, r.Path)
+		}
 		proj := catalog.Project{
 			Repo:     repoName,
-			Category: deriveCategory(repoName, r.Path),
+			Category: category,
 			Scan: catalog.ScanFacts{
-				Remote: r.Remote,
+				Remote: displayRemote,
 				Path:   r.Path,
 			},
 		}
@@ -279,9 +311,15 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 		}
 
 		// GH facts (PRs/issues/release) — degrade per field on ErrGHUnavailable.
-		ghFacts, ghErr := scanner.GHFactsDetailed(repoName)
+		var ghFacts scanner.GHFactsResult
+		var ghErr error
+		if githubName == "" {
+			ghErr = scanner.ErrGHUnavailable
+		} else {
+			ghFacts, ghErr = scanner.GHFactsDetailed(githubName)
+		}
 		if ghErr != nil {
-			fmt.Fprintf(stderr, "warn: gh facts %s: %v (emitting ?)\n", repoName, ghErr)
+			fmt.Fprintf(stderr, "warn: repository enrichment unavailable for %s (emitting ?)\n", repoName)
 		}
 		proj.Release = catalog.ReleaseFacts{
 			LatestRelease:        ghFacts.LatestRelease,
@@ -294,7 +332,7 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 
 		// Registry entry (private + minEngineVersion) if this is a plugin
 		// with a manifest in the registry tree.
-		if registryDir != "" {
+		if registryDir != "" && githubName != "" {
 			if manifestPath, ok := findRegistryManifest(registryDir, repoName); ok {
 				entry, entryErr := scanner.LoadRegistryEntry(manifestPath)
 				if entryErr != nil {
@@ -342,20 +380,26 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 	existing := parseExistingCatalog(portfolioPath, stderr)
 	merged := catalog.Merge(existing, scanned)
 
-	portfolioFile, err := os.Create(portfolioPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: write PORTFOLIO.md: %v\n", err)
-		return 6
-	}
-	if wErr := catalog.WriteCatalog(portfolioFile, merged, inv); wErr != nil {
-		portfolioFile.Close()
+	var portfolioBuf bytes.Buffer
+	if wErr := catalog.WriteCatalog(&portfolioBuf, merged, inv); wErr != nil {
 		fmt.Fprintf(stderr, "error: render PORTFOLIO.md: %v\n", wErr)
 		return 7
 	}
-	portfolioFile.Close()
+	if err := validateOutputs(); err != nil {
+		fmt.Fprintf(stderr, "error: output owner changed (V7 aborting write): %v\n", err)
+		return 3
+	}
+	if err := deps.WriteFileAtomic(portfolioPath, portfolioBuf.Bytes(), 0o600); err != nil {
+		fmt.Fprintf(stderr, "error: write PORTFOLIO.md: %v\n", err)
+		return 6
+	}
 	fmt.Fprintf(stdout, "scan: wrote %s (%d projects)\n", portfolioPath, len(merged))
 
 	// Write FOLLOWUPS.md.
+	if err := validateOutputs(); err != nil {
+		fmt.Fprintf(stderr, "error: output owner changed (V7 aborting write): %v\n", err)
+		return 3
+	}
 	if wErr := writeFollowups(filepath.Join(docsDir, "FOLLOWUPS.md"), fups); wErr != nil {
 		fmt.Fprintf(stderr, "warn: write FOLLOWUPS.md: %v\n", wErr)
 	} else {
@@ -367,6 +411,10 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 	// ONLY the scan rows (P-V1). If PROJECTS.md is absent, skip — the file is
 	// opt-in (never created by scan). Missing-member repos are warned on
 	// stderr (P-V6).
+	if err := validateOutputs(); err != nil {
+		fmt.Fprintf(stderr, "error: output owner changed (V7 aborting write): %v\n", err)
+		return 3
+	}
 	writeProjectsRollup(docsDir, merged, stdout, stderr)
 
 	// 8. Optional reverse-dependency catalog generation (--deps). V7 visibility
@@ -374,7 +422,7 @@ func runScan(ctx context.Context, opts scanOptions, stdout, stderr io.Writer) in
 	if opts.includeDeps {
 		if code := runDepsScan(ctx, depsScanOptions{
 			workspaceRoot:    ws,
-			visibilityTarget: opts.visibilityTarget,
+			visibilityTarget: owner.repo,
 			skipVisibility:   true,
 			repos:            repos,
 		}, stdout, stderr); code != 0 {
@@ -447,14 +495,13 @@ func writeProjectsRollup(docsDir string, scanned []catalog.Project, stdout, stde
 		}
 	}
 
-	f, err := os.Create(projectsPath)
-	if err != nil {
-		fmt.Fprintf(stderr, "warn: write PROJECTS.md: %v\n", err)
+	var buf bytes.Buffer
+	if wErr := projects.Write(&buf, merged, unmapped); wErr != nil {
+		fmt.Fprintf(stderr, "warn: render PROJECTS.md: %v\n", wErr)
 		return
 	}
-	defer f.Close()
-	if wErr := projects.Write(f, merged, unmapped); wErr != nil {
-		fmt.Fprintf(stderr, "warn: render PROJECTS.md: %v\n", wErr)
+	if err := deps.WriteFileAtomic(projectsPath, buf.Bytes(), 0o600); err != nil {
+		fmt.Fprintf(stderr, "warn: write PROJECTS.md: %v\n", err)
 		return
 	}
 	fmt.Fprintf(stdout, "scan: wrote %s (%d projects)\n", projectsPath, len(merged))
@@ -594,18 +641,6 @@ func findRegistryManifest(registryDir, repoName string) (string, bool) {
 	return "", false
 }
 
-// deriveRepoName derives the owner/name from a remote URL or falls back to
-// the on-disk dir name. Used as the Merge match key. Delegates remote
-// normalization to catalog.NormalizeRepo (the canonical key helper shared
-// with the projects roll-up).
-func deriveRepoName(remote, path string) string {
-	if norm := catalog.NormalizeRepo(remote); norm != "" && strings.Contains(norm, "/") {
-		return norm
-	}
-	// Fall back to the dir name.
-	return filepath.Base(path)
-}
-
 // deriveCategory classifies a repo by name/path for the status overview.
 func deriveCategory(repoName, path string) string {
 	base := repoBaseName(repoName)
@@ -697,7 +732,7 @@ func writeFollowups(path string, fups []followups.FollowUp) error {
 		}
 		b.WriteString(manualSection)
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
+	return deps.WriteFileAtomic(path, []byte(b.String()), 0o600)
 }
 
 func readManualFollowupsSection(path string) (string, error) {

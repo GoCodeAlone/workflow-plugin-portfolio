@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+
+	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/catalog"
 )
 
 // ErrGHUnavailable is a sentinel skip error returned by GHFacts when the gh
@@ -53,8 +55,8 @@ var ghCache = struct {
 // zero values for known zeroes. New callers that can render partial results
 // should use GHFactsDetailed.
 //
-// The three gh invocations use CombinedOutput so stderr is available for the
-// error message:
+// The gh invocations use explicit github.com identity and stdout only;
+// raw stderr is never propagated:
 //
 //	gh pr list --state open --json number
 //	gh issue list --state open --json number
@@ -80,8 +82,8 @@ func GHFacts(repoFullName string) (openPRs, openIssues int, latestRelease string
 // flags; a non-nil error is returned only when gh cannot provide any field or
 // the repo name is invalid.
 func GHFactsDetailed(repoFullName string) (GHFactsResult, error) {
-	if strings.TrimSpace(repoFullName) == "" {
-		return GHFactsResult{}, fmt.Errorf("%w: empty repo name", ErrGHUnavailable)
+	if !catalog.ValidGitHubRepoName(repoFullName) {
+		return GHFactsResult{}, fmt.Errorf("%w: invalid GitHub repository identity", ErrGHUnavailable)
 	}
 
 	// Cache hit.
@@ -132,10 +134,10 @@ func GHFactsDetailed(repoFullName string) (GHFactsResult, error) {
 // ghCount runs `gh <kind> <repo> <args...>` expecting a JSON array, returning
 // the element count. A non-zero exit or unparseable JSON -> ErrGHUnavailable.
 func ghCount(repoFullName, kind string, args ...string) (int, error) {
-	full := append([]string{kind, "list", "--repo", repoFullName}, args...)
-	out, err := exec.Command("gh", full...).CombinedOutput()
+	full := append([]string{kind, "list", "--repo", "github.com/" + repoFullName}, args...)
+	out, err := exec.Command("gh", full...).Output()
 	if err != nil {
-		return 0, fmt.Errorf("%w: gh %s list %q: %v (%s)", ErrGHUnavailable, kind, repoFullName, err, strings.TrimSpace(string(out)))
+		return 0, fmt.Errorf("%w: gh %s list %q: %v", ErrGHUnavailable, kind, repoFullName, err)
 	}
 	var arr []json.RawMessage
 	if jErr := json.Unmarshal(out, &arr); jErr != nil {
@@ -151,9 +153,9 @@ func ghLatestRelease(repoFullName string) (string, error) {
 	if tag, err := ghLatestReleaseView(repoFullName); err == nil {
 		return tag, nil
 	}
-	out, err := exec.Command("gh", "release", "list", "--repo", repoFullName, "--exclude-drafts", "--exclude-pre-releases", "--limit", "1").CombinedOutput()
+	out, err := exec.Command("gh", "release", "list", "--repo", "github.com/"+repoFullName, "--exclude-drafts", "--exclude-pre-releases", "--limit", "1").Output()
 	if err != nil {
-		return "", fmt.Errorf("%w: gh release list %q: %v (%s)", ErrGHUnavailable, repoFullName, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("%w: gh release list %q: %v", ErrGHUnavailable, repoFullName, err)
 	}
 	trimmed := strings.TrimSpace(string(out))
 	if trimmed == "" {
@@ -172,9 +174,9 @@ func ghLatestRelease(repoFullName string) (string, error) {
 }
 
 func ghLatestReleaseView(repoFullName string) (string, error) {
-	out, err := exec.Command("gh", "release", "view", "--repo", repoFullName, "--json", "tagName,isPrerelease").CombinedOutput()
+	out, err := exec.Command("gh", "release", "view", "--repo", "github.com/"+repoFullName, "--json", "tagName,isPrerelease").Output()
 	if err != nil {
-		return "", fmt.Errorf("%w: gh release view %q: %v (%s)", ErrGHUnavailable, repoFullName, err, strings.TrimSpace(string(out)))
+		return "", fmt.Errorf("%w: gh release view %q: %v", ErrGHUnavailable, repoFullName, err)
 	}
 	trimmed := strings.TrimSpace(string(out))
 	if trimmed == "" {
@@ -188,7 +190,7 @@ func ghLatestReleaseView(repoFullName string) (string, error) {
 		return "", fmt.Errorf("%w: gh release view %q: unmarshal JSON (%v)", ErrGHUnavailable, repoFullName, jErr)
 	}
 	if payload.IsPrerelease {
-		return "", fmt.Errorf("%w: gh release view %q returned prerelease %q", ErrGHUnavailable, repoFullName, payload.TagName)
+		return "", fmt.Errorf("%w: gh release view %q returned a prerelease", ErrGHUnavailable, repoFullName)
 	}
 	return payload.TagName, nil
 }

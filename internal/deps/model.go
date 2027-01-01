@@ -450,12 +450,11 @@ func SanitizeRef(raw string) string {
 	return s
 }
 
-// DeriveRepoIdentity converts a remote URL (or fallback directory name) into
-// the canonical portfolio repo key using catalog.NormalizeRepo.
+// DeriveRepoIdentity retains known GitHub keys and explicitly local keys
+// for unsupported or ambiguous provider identities.
 func DeriveRepoIdentity(remote, fallbackName string) string {
-	cleanRemote := SanitizeRef(remote)
-	if norm := catalog.NormalizeRepo(cleanRemote); norm != "" && strings.Contains(norm, "/") {
-		return canonicalOrgCasing(norm)
+	if name := GitHubCheckoutIdentity(remote); name != "" {
+		return name
 	}
-	return strings.TrimSpace(fallbackName)
+	return catalog.LocalCheckoutName(fallbackName)
 }

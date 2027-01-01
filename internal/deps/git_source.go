@@ -6,11 +6,11 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/catalog"
 	"github.com/GoCodeAlone/workflow-plugin-portfolio/internal/scanner"
 )
 
@@ -215,9 +215,9 @@ func ScanWorkspace(workspaceRoot string, opts ScanOptions) (*Catalog, error) {
 		targets = reconcileCensus(repos, opts.Census, cat)
 	} else {
 		for _, r := range repos {
-			key := DeriveRepoIdentity(r.Remote, filepath.Base(r.Path))
+			key := canonicalOrgCasing(r.GitHubName())
 			if key == "" {
-				key = filepath.Base(r.Path)
+				key = catalog.LocalCheckoutName(r.Path)
 			}
 			targets = append(targets, censusTarget{repo: r, key: key})
 		}

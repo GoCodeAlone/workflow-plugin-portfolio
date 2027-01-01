@@ -102,7 +102,7 @@ func TestScanE2EWritesPortfolioWithBlocks(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := runScanForTest(t.Context(), ws, taxPath, &stdout, &stderr)
+	code := runScanForTest(t, t.Context(), ws, taxPath, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("scan exit %d; stderr:\n%s\nstdout:\n%s", code, stderr.String(), stdout.String())
 	}
@@ -162,7 +162,7 @@ func TestScanE2EPreservesManualFollowupsSection(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := runScanForTest(t.Context(), ws, taxPath, &stdout, &stderr); code != 0 {
+	if code := runScanForTest(t, t.Context(), ws, taxPath, &stdout, &stderr); code != 0 {
 		t.Fatalf("scan exit %d; stderr:\n%s\nstdout:\n%s", code, stderr.String(), stdout.String())
 	}
 
@@ -214,7 +214,7 @@ func TestScanE2ERelativeWorkspaceRootDiscoversReposAndPreservesManualFollowups(t
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := runScanForTest(t.Context(), ".", taxPath, &stdout, &stderr); code != 0 {
+	if code := runScanForTest(t, t.Context(), ".", taxPath, &stdout, &stderr); code != 0 {
 		t.Fatalf("scan exit %d; stderr:\n%s\nstdout:\n%s", code, stderr.String(), stdout.String())
 	}
 
@@ -277,7 +277,7 @@ func TestScanE2EV1StatusPreservedAcrossRuns(t *testing.T) {
 
 	// Run 1.
 	var stdout1, stderr1 bytes.Buffer
-	if code := runScanForTest(t.Context(), ws, taxPath, &stdout1, &stderr1); code != 0 {
+	if code := runScanForTest(t, t.Context(), ws, taxPath, &stdout1, &stderr1); code != 0 {
 		t.Fatalf("run1 scan exit %d; stderr:\n%s", code, stderr1.String())
 	}
 	run1Data, err := os.ReadFile(seedPath)
@@ -293,7 +293,7 @@ func TestScanE2EV1StatusPreservedAcrossRuns(t *testing.T) {
 
 	// Run 2 (idempotency proof).
 	var stdout2, stderr2 bytes.Buffer
-	if code := runScanForTest(t.Context(), ws, taxPath, &stdout2, &stderr2); code != 0 {
+	if code := runScanForTest(t, t.Context(), ws, taxPath, &stdout2, &stderr2); code != 0 {
 		t.Fatalf("run2 scan exit %d; stderr:\n%s", code, stderr2.String())
 	}
 	run2Data, err := os.ReadFile(seedPath)
@@ -366,7 +366,7 @@ func TestScanE2EMissingTaxonomyDegrades(t *testing.T) {
 
 	missingTax := filepath.Join(ws, "no-such-taxonomy.yaml")
 	var stdout, stderr bytes.Buffer
-	code := runScanForTest(t.Context(), ws, missingTax, &stdout, &stderr)
+	code := runScanForTest(t, t.Context(), ws, missingTax, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("degraded scan should exit 0, got %d; stderr:\n%s", code, stderr.String())
 	}
@@ -441,7 +441,11 @@ status:
 // runScanForTest invokes the scan subcommand against a tempdir workspace,
 // bypassing the gh visibility assert (which would fail on a fake workspace
 // repo). Returns the exit code. Uses context.Background semantics.
-func runScanForTest(ctx context.Context, ws, taxonomyPath string, stdout, stderr *bytes.Buffer) int {
+func runScanForTest(t *testing.T, ctx context.Context, ws, taxonomyPath string, stdout, stderr *bytes.Buffer) int {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(ws, ".git")); os.IsNotExist(err) {
+		makeFixtureGitRepo(t, ws, "https://github.com/GoCodeAlone/workspace.git")
+	}
 	opts := scanOptions{
 		workspaceRoot:    ws,
 		taxonomyPath:     taxonomyPath,

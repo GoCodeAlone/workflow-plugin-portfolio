@@ -67,7 +67,7 @@ phase: 2
 
 	// Run scan.
 	var stdout, stderr bytes.Buffer
-	code := runScanForTest(t.Context(), ws, taxPath, &stdout, &stderr)
+	code := runScanForTest(t, t.Context(), ws, taxPath, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("scan exit %d; stderr:\n%s\nstdout:\n%s", code, stderr.String(), stdout.String())
 	}
@@ -151,7 +151,7 @@ phase: 1
 	runOnce := func() string {
 		t.Helper()
 		var stdout, stderr bytes.Buffer
-		if code := runScanForTest(t.Context(), ws, taxPath, &stdout, &stderr); code != 0 {
+		if code := runScanForTest(t, t.Context(), ws, taxPath, &stdout, &stderr); code != 0 {
 			t.Fatalf("scan exit %d; stderr:\n%s", code, stderr.String())
 		}
 		data, err := os.ReadFile(projectsPath)
@@ -196,7 +196,7 @@ func TestScanE2EProjectsRollupOptInNotCreatedWhenAbsent(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	code := runScanForTest(t.Context(), ws, taxPath, &stdout, &stderr)
+	code := runScanForTest(t, t.Context(), ws, taxPath, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("scan exit %d; stderr:\n%s", code, stderr.String())
 	}
@@ -264,7 +264,7 @@ func TestScanE2EProjectsGlobRollupWithPrecedence(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := runScanForTest(t.Context(), ws, taxPath, &stdout, &stderr); code != 0 {
+	if code := runScanForTest(t, t.Context(), ws, taxPath, &stdout, &stderr); code != 0 {
 		t.Fatalf("scan exit %d; stderr:\n%s\nstdout:\n%s", code, stderr.String(), stdout.String())
 	}
 
